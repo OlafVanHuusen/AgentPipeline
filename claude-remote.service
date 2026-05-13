@@ -1,0 +1,15 @@
+[Unit]
+Description=Claude Code Remote Control
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/claudedev/workspace
+ExecStart=%h/.nvm/versions/node/v22/bin/claude remote-control --name "Surface Server" --spawn same-dir
+Restart=always
+RestartSec=10
+Environment=PATH=%h/.nvm/versions/node/v22/bin:/usr/local/bin:/usr/bin:/bin
+
+[Install]
+WantedBy=default.target
