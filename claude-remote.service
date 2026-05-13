@@ -6,7 +6,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=/home/claudedev/workspace
-ExecStart=/bin/bash -c 'source $HOME/.nvm/nvm.sh && claude remote-control --name "Surface Server" --spawn same-dir'
+ExecStart=/bin/bash -c 'source $HOME/.nvm/nvm.sh && yes y | claude remote-control --name "Surface Server" --spawn same-dir'
 Restart=always
 RestartSec=10
 Environment=HOME=/home/claudedev
