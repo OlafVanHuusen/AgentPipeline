@@ -66,6 +66,21 @@ npm install -g @anthropic-ai/claude-code
 # Create workspace
 mkdir -p ~/workspace
 
+# Generate SSH key for GitHub access
+if [ ! -f ~/.ssh/id_ed25519 ]; then
+  mkdir -p ~/.ssh && chmod 700 ~/.ssh
+  ssh-keygen -t ed25519 -C "$USER@$(hostname)" -f ~/.ssh/id_ed25519 -N ""
+  ssh-keyscan github.com >> ~/.ssh/known_hosts 2>/dev/null
+  echo ""
+  echo ">>> Add this public key to GitHub (https://github.com/settings/keys):"
+  cat ~/.ssh/id_ed25519.pub
+  echo ""
+fi
+
+# Configure git
+git config --global user.name "$USER"
+echo "Set git user.email with: git config --global user.email 'you@example.com'"
+
 # Pre-enable remote control so it doesn't prompt interactively
 mkdir -p ~/.claude
 if [ -f ~/.claude/settings.json ]; then
@@ -106,15 +121,27 @@ echo "  Setup complete!"
 echo "========================================="
 echo ""
 echo "Manual steps remaining:"
-echo "  1. Login to Claude as $DEVUSER:"
-echo "     sudo -iu $DEVUSER claude login"
 echo ""
-echo "  2. Start the remote-control service:"
-echo "     sudo -iu $DEVUSER bash -c 'export XDG_RUNTIME_DIR=/run/user/\$(id -u) && systemctl --user start claude-remote'"
+echo "  1. Add the SSH public key printed above to GitHub:"
+echo "     https://github.com/settings/keys"
 echo ""
-echo "  3. Set up Tailscale:"
+echo "  2. Set git email for $DEVUSER:"
+echo "     sudo -iu $DEVUSER git config --global user.email 'you@example.com'"
+echo ""
+echo "  3. Login to Claude (interactive — requires Pro/Team subscription):"
+echo "     sudo -iu $DEVUSER bash -c 'source ~/.nvm/nvm.sh && claude login'"
+echo ""
+echo "  4. Accept workspace trust (interactive — run once):"
+echo "     sudo -iu $DEVUSER bash -c 'source ~/.nvm/nvm.sh && cd ~/workspace && claude'"
+echo "     (type /exit after the trust prompt)"
+echo ""
+echo "  5. Start the remote-control service:"
+echo "     DEVUID=\$(id -u $DEVUSER)"
+echo "     sudo -iu $DEVUSER bash -c \"DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/\$DEVUID/bus systemctl --user start claude-remote\""
+echo ""
+echo "  6. Set up Tailscale (interactive auth):"
 echo "     sudo tailscale up"
 echo ""
-echo "  4. Get Surface Tailscale IP:"
+echo "  7. Get Tailscale IP:"
 echo "     tailscale ip -4"
 echo ""

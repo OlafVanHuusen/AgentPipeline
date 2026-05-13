@@ -3,3 +3,5 @@ node_modules/
 .env.*
 *.pem
 *.key
+*.stackdump
+ssh_*.py
