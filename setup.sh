@@ -66,6 +66,21 @@ npm install -g @anthropic-ai/claude-code
 # Create workspace
 mkdir -p ~/workspace
 
+# Pre-enable remote control so it doesn't prompt interactively
+mkdir -p ~/.claude
+if [ -f ~/.claude/settings.json ]; then
+  python3 -c "
+import json
+with open('$HOME/.claude/settings.json') as f:
+    s = json.load(f)
+s['remoteControlAtStartup'] = True
+with open('$HOME/.claude/settings.json', 'w') as f:
+    json.dump(s, f, indent=2)
+"
+else
+  echo '{"remoteControlAtStartup": true}' > ~/.claude/settings.json
+fi
+
 USEREOF
 
 echo "=== Installing systemd user service ==="

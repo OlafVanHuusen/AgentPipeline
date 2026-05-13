@@ -6,10 +6,10 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=/home/claudedev/workspace
-ExecStart=%h/.nvm/versions/node/v22/bin/claude remote-control --name "Surface Server" --spawn same-dir
+ExecStart=/bin/bash -c 'source $HOME/.nvm/nvm.sh && claude remote-control --name "Surface Server" --spawn same-dir'
 Restart=always
 RestartSec=10
-Environment=PATH=%h/.nvm/versions/node/v22/bin:/usr/local/bin:/usr/bin:/bin
+Environment=HOME=/home/claudedev
 
 [Install]
 WantedBy=default.target
