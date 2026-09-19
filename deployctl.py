@@ -25,8 +25,15 @@ import urllib.request
 # SurfaceDump holds mini projects that have no repository of their own. Every
 # other app is declared by a manifest in its own repository, listed in registry.json.
 REPOSITORY = os.environ.get('SURFACEDUMP_REPO', 'OlafVanHuusen/SurfaceDump')
+# Who to mention when a deploy needs a person. Derived, so there is one place
+# the account name is written down.
+OWNER = REPOSITORY.split('/')[0]
 BRANCH = os.environ.get('SURFACEDUMP_BRANCH', 'main')
-MANIFEST = 'surfacedump.json'
+MANIFEST = 'deploy.json'
+# An app published before the manifest was renamed still carries the old name.
+# A deployed app must never need a commit just to keep being deployed, so both
+# names are read and only the new one is ever asked for.
+MANIFEST_NAMES = (MANIFEST, 'surfacedump.json')
 DOMAIN = os.environ.get('SURFACEDUMP_DOMAIN', 'clicque.de')
 REPO_NAME = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*$')
 # Every managed stack is named sd-<slug>; nothing outside that prefix is ever
@@ -133,19 +140,119 @@ def announce(app):
     issue = app.get('issue')
     if not issue:
         return ''
-    body = ('`' + app['slug'] + '` is deployed on the Surface and answering its health check.\n\n'
+    body = ('`' + app['slug'] + '` is deployed and answering its health check.\n\n'
             '**One step left, and it is yours:** Cloudflare Zero Trust -> Networks -> Tunnels -> '
             'your tunnel -> Public Hostname -> Add\n'
             f'- Subdomain: `{app["slug"]}`\n'
             f'- Domain: `{DOMAIN}`\n'
             f'- Service: `HTTP` -> `localhost:{app["port"]}`\n\n'
-            f'Until you do that it is reachable only on the Surface itself, at '
+            f'Until you do that it is reachable only on the host itself, at '
             f'`http://127.0.0.1:{app["port"]}`.\n'
             'It keeps itself current: every push to the default branch rebuilds the image and the '
             'next reconcile pulls it.')
-    result = subprocess.run(['gh', 'issue', 'comment', issue, '--body', body],
-                            text=True, capture_output=True, timeout=60)
+    react(issue, 'done')
+    return say(issue, body)
+
+
+# The agent runner marks a ticket with a reaction as it moves; a deploy is the
+# last step of that same ticket, so it speaks the same eight-reaction language
+# rather than inventing a second one.
+REACTIONS = {'done': 'hooray', 'blocked': 'confused'}
+REACTION_MARKS = ('eyes', 'rocket', 'hooray', 'confused', '+1', '-1')
+
+
+def issue_ref(issue):
+    """(repository, number) from the issue URL an app was published from."""
+    parts = (issue or '').rstrip('/').split('/')
+    if len(parts) < 4 or parts[-2] != 'issues' or not parts[-1].isdigit():
+        return '', ''
+    return parts[-4] + '/' + parts[-3], parts[-1]
+
+
+def react(issue, mark):
+    """Leave one lifecycle reaction on the issue that asked for this app."""
+    repo, number = issue_ref(issue)
+    if not repo:
+        return
+    want = REACTIONS.get(mark or '', '')
+    path = '/repos/%s/issues/%s/reactions' % (repo, number)
+    try:
+        mine = json.loads(quiet(['api', path]) or '[]')
+    except ValueError:
+        return
+    for found in mine:
+        if ((found.get('user') or {}).get('login') != OWNER
+                or found.get('content') not in REACTION_MARKS):
+            continue
+        if found.get('content') == want:
+            want = ''
+        else:
+            quiet(['api', '--method', 'DELETE', '%s/%s' % (path, found['id'])])
+    if want:
+        quiet(['api', '--method', 'POST', path, '-f', 'content=' + want])
+
+
+def quiet(argv):
+    """A gh call whose failure changes nothing. Returns its output, never raises."""
+    try:
+        result = subprocess.run(['gh'] + argv, capture_output=True, text=True, timeout=30)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return ''
+    return result.stdout if not result.returncode else ''
+
+
+def say(issue, body):
+    """Comment on the issue that asked for an app. Best effort, never raises."""
+    try:
+        result = subprocess.run(['gh', 'issue', 'comment', issue, '--body', body],
+                                text=True, capture_output=True, timeout=60)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        return f' (could not comment on {issue}: {error})'
     return '' if result.returncode == 0 else f' (could not comment on {issue})'
+
+
+# A deploy that succeeds says so on the issue the owner is already watching. A
+# deploy that fails used to say nothing at all, which made a broken deploy look
+# exactly like a slow one - and the only thing that ever mentioned it was the
+# 07:30 health report, the next morning.
+TROUBLE = {
+    'failed': ('could not be deployed',
+               'The reconcile runs again in five minutes, so a temporary cause clears by itself. '
+               'On a **first** deploy the usual cause is that the image was never built - check '
+               'the Actions tab of the repository. Nothing is serving for it in the meantime.'),
+    'rolled-back': ('went unhealthy on its new image and was rolled back',
+                    'The previous image is serving again, so the app is up - but the latest '
+                    'commit is **not** live. The failed image is held back until a new one is '
+                    'pushed, so nothing flaps. Push a fix and it deploys itself.'),
+    'down': ('never answered its health check, and its stack was stopped',
+             'There was no earlier working image to fall back to, so nothing is serving. Push a '
+             'fix and the next reconcile brings it up.'),
+}
+
+
+def alert(app, entry, kind, detail):
+    """Tell the issue an app is in trouble - once per change of kind, not per tick."""
+    issue = app.get('issue')
+    was = entry.get('alerted', '')
+    entry['alerted'] = kind
+    if not issue or was == kind:
+        return ''
+    headline, guidance = TROUBLE[kind]
+    react(issue, 'blocked')
+    return say(issue, f'@{OWNER} `{app["slug"]}` {headline}.\n\n'
+                      f'**{detail}**\n\n{guidance}\n\n'
+                      f'`deployctl status` on the runner shows it, and the daily health report '
+                      f'keeps listing it until it is healthy again.')
+
+
+def recovered(app, entry):
+    """Close the loop on an alert, so silence never has to be interpreted."""
+    issue = app.get('issue')
+    if not issue or not entry.get('alerted'):
+        return ''
+    react(issue, 'done')
+    return say(issue, f'`{app["slug"]}` is healthy again and serving on '
+                      f'`localhost:{app["port"]}`. Nothing further is needed.')
 
 
 def data_home():
@@ -252,18 +359,19 @@ def remote_manifest(repo, branch):
     One unreachable repository must never stop the reconcile, so even gh being
     absent from PATH comes back as an error string rather than an exception.
     """
-    try:
-        result = subprocess.run(['gh', 'api', '-H', 'Accept: application/vnd.github.raw',
-                                 f'/repos/{repo}/contents/{MANIFEST}?ref={branch}'],
-                                text=True, capture_output=True, timeout=60)
-    except (OSError, subprocess.SubprocessError) as error:
-        return None, str(error)[:200]
-    if result.returncode:
+    for name in MANIFEST_NAMES:
+        try:
+            result = subprocess.run(['gh', 'api', '-H', 'Accept: application/vnd.github.raw',
+                                     f'/repos/{repo}/contents/{name}?ref={branch}'],
+                                    text=True, capture_output=True, timeout=60)
+        except (OSError, subprocess.SubprocessError) as error:
+            return None, str(error)[:200]
+        if not result.returncode:
+            return result.stdout, ''
         output = ' '.join((result.stdout + result.stderr).split())
-        if '404' in output or 'Not Found' in output:
-            return None, ''
-        return None, output[:200]
-    return result.stdout, ''
+        if '404' not in output and 'Not Found' not in output:
+            return None, output[:200]
+    return None, ''
 
 
 def state_path():
@@ -520,7 +628,13 @@ def healthy(app):
 def reconcile(app, known):
     """Bring one app to the state its manifest asks for. Returns a report line."""
     slug = app['slug']
-    previous = known.get(slug, {}).get('digest', '')
+    entry = known.get(slug, {})
+    previous = entry.get('digest', '')
+    # Carried through every exit below. Losing `announced` re-announces an app on
+    # recovery; losing `origin` makes an unreadable manifest look like a deleted
+    # one and takes the stack down; losing `alerted` repeats the alert every tick.
+    carried = {'origin': app['origin'], 'announced': bool(entry.get('announced')),
+               'alerted': entry.get('alerted', '')}
     if not app.get('enabled', True):
         if previous:
             compose(app, previous or app['image'], 'down')
@@ -538,32 +652,40 @@ def reconcile(app, known):
                        'detail': 'waiting for secrets: ' + ', '.join(waiting)}
         return (f'{slug}: waiting for secrets: ' + ', '.join(waiting)
                 + f' (run: deployctl secrets {slug} {waiting[0]}=...)')
-    known.get(slug, {}).pop('waiting', None)
+    entry.pop('waiting', None)
     ensure_volumes(app)
     run(['docker', 'pull', app['image']], timeout=1800)
     wanted = digest_of(app['image'])
-    if wanted == previous and known.get(slug, {}).get('healthy'):
+    if wanted == previous and entry.get('healthy'):
         return f'{slug}: already current'
+    if wanted == entry.get('refused') and entry.get('healthy'):
+        # This exact image already failed its health check and was rolled back.
+        # Without this the reconcile would redeploy it, fail, and roll back again
+        # every five minutes - an app flapping down and up until someone looked.
+        return f'{slug}: holding {previous.split("@")[-1][:19]}; the current image failed already'
     compose(app, wanted, 'up', '-d', '--remove-orphans')
     ok, detail = healthy(app)
     if ok:
-        told = bool(known.get(slug, {}).get('announced'))
-        known[slug] = {'digest': wanted, 'port': app['port'], 'healthy': True,
-                       'origin': app['origin'], 'announced': True,
-                       'updated': time.time(), 'detail': detail}
-        note = '' if told else announce(app)
+        known[slug] = {**carried, 'digest': wanted, 'port': app['port'], 'healthy': True,
+                       'announced': True, 'updated': time.time(), 'detail': detail}
+        note = '' if carried['announced'] else announce(app)
+        note += recovered(app, carried)
+        known[slug]['alerted'] = ''
         return f'{slug}: deployed {wanted.split("@")[-1][:19]} ({detail}){note}'
     # Unhealthy: go back to the last digest that worked, or stop the stack.
     if previous and previous != wanted:
         compose(app, previous, 'up', '-d')
         back, back_detail = healthy(app)
-        known[slug] = {'digest': previous, 'port': app['port'], 'healthy': back,
-                       'updated': time.time(), 'detail': f'rolled back: {back_detail}'}
-        return f'{slug}: UNHEALTHY ({detail}); rolled back to the previous image'
+        known[slug] = {**carried, 'digest': previous, 'port': app['port'], 'healthy': back,
+                       'refused': wanted, 'updated': time.time(),
+                       'detail': f'rolled back: {back_detail}'}
+        note = alert(app, known[slug], 'rolled-back', detail)
+        return f'{slug}: UNHEALTHY ({detail}); rolled back to the previous image{note}'
     compose(app, wanted, 'down')
-    known[slug] = {'digest': wanted, 'port': app['port'], 'healthy': False,
+    known[slug] = {**carried, 'digest': wanted, 'port': app['port'], 'healthy': False,
                    'updated': time.time(), 'detail': detail}
-    return f'{slug}: UNHEALTHY ({detail}); stack stopped, nothing to roll back to'
+    note = alert(app, known[slug], 'down', detail)
+    return f'{slug}: UNHEALTHY ({detail}); stack stopped, nothing to roll back to{note}'
 
 
 def sync():
@@ -577,10 +699,12 @@ def sync():
         except (RuntimeError, OSError, subprocess.TimeoutExpired) as error:
             # Keep any known-good digest so a later run can still roll back to it,
             # and keep the reason where `status` will show it.
-            known[app['slug']] = {**known.get(app['slug'], {}), 'port': app['port'],
-                                  'healthy': False, 'updated': time.time(),
-                                  'detail': ' '.join(str(error).split())[:200]}
-            lines.append(f'{app["slug"]}: FAILED {error}')
+            detail = ' '.join(str(error).split())[:200]
+            known[app['slug']] = {**known.get(app['slug'], {}), 'origin': app['origin'],
+                                  'port': app['port'], 'healthy': False,
+                                  'updated': time.time(), 'detail': detail}
+            note = alert(app, known[app['slug']], 'failed', detail)
+            lines.append(f'{app["slug"]}: FAILED {error}{note}')
     # An app that is no longer declared has its stack taken down - but only when its
     # source is really gone, not when one manifest read came back empty.
     registered = set(registry())

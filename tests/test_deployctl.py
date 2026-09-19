@@ -549,6 +549,53 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual(apps, [])
         self.assertIn('could not read', problems[0])
 
+    def test_a_manifest_under_the_old_name_is_still_read(self):
+        """An app deployed before the rename must not need a commit to survive."""
+        asked = []
+
+        def answer(argv, **kwargs):
+            asked.append(argv[-1])
+            if app.MANIFEST in argv[-1]:
+                return subprocess.CompletedProcess(argv, 1, stdout='', stderr='HTTP 404: Not Found')
+            return subprocess.CompletedProcess(argv, 0, stdout=self.manifest(), stderr='')
+
+        with patch.object(app.subprocess, 'run', side_effect=answer):
+            text, error = app.remote_manifest('owner/OldGame', 'main')
+        self.assertEqual(error, '')
+        self.assertIn('oldgame', text)
+        # The new name is asked for first; the old one is only the fallback.
+        self.assertIn(app.MANIFEST, asked[0])
+        self.assertIn('surfacedump.json', asked[1])
+
+    def test_neither_manifest_name_is_a_problem_only_an_absence(self):
+        missing = subprocess.CompletedProcess([], 1, stdout='', stderr='HTTP 404: Not Found')
+        with patch.object(app.subprocess, 'run', return_value=missing):
+            text, error = app.remote_manifest('owner/OldGame', 'main')
+        self.assertEqual((text, error), (None, ''))
+
+    def test_an_issue_url_becomes_the_repository_and_number_to_react_on(self):
+        self.assertEqual(app.issue_ref('https://github.com/owner/OldGame/issues/4'),
+                         ('owner/OldGame', '4'))
+        self.assertEqual(app.issue_ref('https://github.com/owner/OldGame/issues/4/'),
+                         ('owner/OldGame', '4'))
+        # Anything else marks nothing rather than guessing at a target.
+        self.assertEqual(app.issue_ref('https://github.com/owner/OldGame/pull/4'), ('', ''))
+        self.assertEqual(app.issue_ref(''), ('', ''))
+
+    def test_a_healthy_first_deploy_marks_the_issue_that_asked_for_it(self):
+        calls = []
+
+        def answer(argv, **kwargs):
+            calls.append(argv)
+            return subprocess.CompletedProcess(argv, 0, stdout='[]', stderr='')
+
+        with patch.object(app.subprocess, 'run', side_effect=answer):
+            app.react('https://github.com/owner/OldGame/issues/4', 'done')
+        posted = [argv for argv in calls if 'POST' in argv]
+        self.assertEqual(len(posted), 1)
+        self.assertIn('/repos/owner/OldGame/issues/4/reactions', posted[0])
+        self.assertIn('content=hooray', posted[0])
+
     def test_an_unreadable_manifest_is_reported_not_guessed_at(self):
         with contextlib.redirect_stdout(io.StringIO()):
             app.register('owner/OldGame', 'main', '')
@@ -624,6 +671,131 @@ class RegistryTests(unittest.TestCase):
             fake.run.reset_mock()
             app.reconcile(one, known)
             fake.run.assert_not_called()
+
+    # --- telling the owner when a deploy goes wrong -------------------------
+
+    def one_app(self):
+        return {'slug': 'oldgame', 'port': 8117, 'origin': 'owner/OldGame',
+                'issue': 'https://github.com/owner/OldGame/issues/4', 'image': 'ghcr.io/o/g',
+                'compose': self.home / 'compose.yml', 'directory': self.home,
+                'volume_names': [], 'mounts': {}, 'env': {}, 'secrets': []}
+
+    @staticmethod
+    def bodies(fake):
+        """Every issue comment body written through the patched subprocess."""
+        written = []
+        for call in fake.run.call_args_list:
+            argv = call.args[0]
+            if argv[:3] == ['gh', 'issue', 'comment']:
+                written.append(argv[argv.index('--body') + 1])
+        return written
+
+    def deploying(self, healthy, digest='ghcr.io/o/g@sha256:new'):
+        """reconcile() with Docker stubbed and `healthy` deciding the outcome."""
+        return (patch.object(app, 'run', return_value=''),
+                patch.object(app, 'digest_of', return_value=digest),
+                patch.object(app, 'compose'),
+                patch.object(app, 'healthy', return_value=healthy))
+
+    def test_a_first_deploy_that_never_comes_up_says_so_on_the_issue(self):
+        known = {}
+        runs, digest, composer, health = self.deploying((False, 'HTTP 502'))
+        with runs, digest, composer, health, patch.object(app, 'subprocess') as fake:
+            fake.run.return_value = subprocess.CompletedProcess([], 0, stdout='', stderr='')
+            line = app.reconcile(self.one_app(), known)
+        self.assertIn('stack stopped, nothing to roll back to', line)
+        told = self.bodies(fake)
+        self.assertEqual(len(told), 1)
+        self.assertIn('@' + app.OWNER, told[0])
+        self.assertIn('never answered its health check', told[0])
+        self.assertIn('HTTP 502', told[0])
+        self.assertEqual(known['oldgame']['alerted'], 'down')
+
+    def failing_run(self, known):
+        """One reconcile of a permanently broken app; returns what it commented."""
+        runs, digest, composer, health = self.deploying((False, 'HTTP 502'))
+        with runs, digest, composer, health, patch.object(app, 'subprocess') as fake:
+            fake.run.return_value = subprocess.CompletedProcess([], 0, stdout='', stderr='')
+            app.reconcile(self.one_app(), known)
+            return self.bodies(fake)
+
+    def test_the_same_failure_is_reported_once_not_every_five_minutes(self):
+        known = {}
+        self.assertEqual(len(self.failing_run(known)), 1)
+        # Still broken, still the same reason: the owner has been told, and a
+        # comment every five minutes would train them to ignore the thread.
+        self.assertEqual(self.failing_run(known), [])
+        self.assertEqual(self.failing_run(known), [])
+        self.assertEqual(known['oldgame']['alerted'], 'down')
+
+    def test_a_bad_image_is_rolled_back_reported_and_not_tried_again(self):
+        known = {'oldgame': {'digest': 'ghcr.io/o/g@sha256:old', 'port': 8117, 'healthy': True,
+                             'origin': 'owner/OldGame', 'announced': True}}
+        runs, digest, composer, _ = self.deploying((False, 'HTTP 500'))
+        with runs, digest, composer, \
+             patch.object(app, 'healthy', side_effect=[(False, 'HTTP 500'), (True, 'HTTP 200')]), \
+             patch.object(app, 'subprocess') as fake:
+            fake.run.return_value = subprocess.CompletedProcess([], 0, stdout='', stderr='')
+            line = app.reconcile(self.one_app(), known)
+            told = self.bodies(fake)
+        self.assertIn('rolled back to the previous image', line)
+        self.assertIn('latest commit is **not** live', told[0])
+        self.assertEqual(known['oldgame']['digest'], 'ghcr.io/o/g@sha256:old')
+        # Announced once already: a rollback must not re-post the Cloudflare step.
+        self.assertTrue(known['oldgame']['announced'])
+        self.assertEqual(known['oldgame']['origin'], 'owner/OldGame')
+        # The next tick must NOT redeploy the image that just failed, or the app
+        # flaps down and up every five minutes until somebody notices.
+        runs, digest, composer, health = self.deploying((True, 'HTTP 200'))
+        with runs, digest, composer, health, patch.object(app, 'compose') as second:
+            line = app.reconcile(self.one_app(), known)
+        second.assert_not_called()
+        self.assertIn('holding', line)
+
+    def test_an_app_that_comes_back_says_so_and_stops_being_alerted(self):
+        known = {'oldgame': {'digest': 'ghcr.io/o/g@sha256:old', 'port': 8117, 'healthy': False,
+                             'origin': 'owner/OldGame', 'announced': True, 'alerted': 'down'}}
+        runs, digest, composer, health = self.deploying((True, 'HTTP 200'))
+        with runs, digest, composer, health, patch.object(app, 'subprocess') as fake:
+            fake.run.return_value = subprocess.CompletedProcess([], 0, stdout='', stderr='')
+            app.reconcile(self.one_app(), known)
+            told = self.bodies(fake)
+        self.assertEqual(len(told), 1)
+        self.assertIn('healthy again', told[0])
+        self.assertNotIn('Subdomain', told[0])        # it was announced long ago
+        self.assertEqual(known['oldgame']['alerted'], '')
+
+    def test_an_app_that_was_never_in_trouble_stays_quiet_on_success(self):
+        known = {'oldgame': {'digest': 'ghcr.io/o/g@sha256:old', 'port': 8117, 'healthy': True,
+                             'origin': 'owner/OldGame', 'announced': True}}
+        runs, digest, composer, health = self.deploying((True, 'HTTP 200'))
+        with runs, digest, composer, health, patch.object(app, 'subprocess') as fake:
+            fake.run.return_value = subprocess.CompletedProcess([], 0, stdout='', stderr='')
+            app.reconcile(self.one_app(), known)
+        self.assertEqual(self.bodies(fake), [])
+
+    def test_an_image_that_was_never_built_is_reported_from_sync(self):
+        # Declared by the repository's own manifest, which is where the issue
+        # that asked for it is recorded - a local apps/ entry has no issue.
+        with contextlib.redirect_stdout(io.StringIO()):
+            app.register('owner/OldGame', 'main', 'https://github.com/owner/OldGame/issues/4')
+        with patch.object(app, 'checkout', return_value=self.work), \
+             patch.object(app, 'remote_manifest', return_value=(self.manifest(), '')), \
+             patch.object(app, 'reconcile', side_effect=RuntimeError('docker pull failed')), \
+             patch.object(app, 'subprocess') as fake, \
+             contextlib.redirect_stdout(io.StringIO()) as out, \
+             contextlib.redirect_stderr(io.StringIO()):
+            # sync() catches subprocess.TimeoutExpired, so the patched module has
+            # to keep handing back a real exception class.
+            fake.TimeoutExpired = subprocess.TimeoutExpired
+            fake.run.return_value = subprocess.CompletedProcess([], 0, stdout='', stderr='')
+            code = app.sync()
+            told = self.bodies(fake)
+        self.assertEqual(code, 1)
+        self.assertIn('FAILED', out.getvalue())
+        self.assertIn('could not be deployed', told[0])
+        # The most likely cause on a first deploy, named so it is not a puzzle.
+        self.assertIn('Actions tab', told[0])
 
 
 if __name__ == '__main__':
