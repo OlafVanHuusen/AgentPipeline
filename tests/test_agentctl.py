@@ -619,6 +619,16 @@ class AgentTests(unittest.TestCase):
         self.assertIn('git push -u origin agent/issue-1-abc', prompt)
         self.assertIn('do not deploy', prompt)
 
+    def test_implementation_prompt_asks_for_repository_notes_in_the_same_pull_request(self):
+        # Per-repository memory is AGENTS.md in the repository itself: already read by every
+        # job, and it reaches the next one only through a pull request the owner merged.
+        prompt = app.IMPLEMENT_TASK.format(branch='agent/issue-1-abc', base='main')
+        self.assertIn('AGENTS.md (or CLAUDE.md', prompt)
+        self.assertIn('this same pull request', prompt)
+        # Nothing about this system may be written into somebody else's repository.
+        self.assertIn('Facts about the repository only', prompt)
+        self.assertIn('adding nothing is the right answer', prompt)
+
 
     # --- Step A: cross-repository intake and publish routing -----------------
 
