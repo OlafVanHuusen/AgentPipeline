@@ -23,7 +23,8 @@ EOF
   fi
 done
 for unit in agent-worker.service agent-worker.timer agent-poll.service agent-poll.timer \
-            agent-doctor.service agent-doctor.timer; do
+            agent-doctor.service agent-doctor.timer \
+            agent-commands.service agent-commands.timer; do
   install -m 644 "$source_dir/services/$unit" "$HOME/.config/systemd/user/$unit"
 done
 export XDG_RUNTIME_DIR="/run/user/$(id -u)"
@@ -37,6 +38,7 @@ Installed. Both timers are installed but NOT enabled; nothing happens until you 
   systemctl --user enable --now agent-poll.timer     # intake: labelled issues -> queue, every 10 min
   systemctl --user enable --now agent-worker.timer   # execution: one queued job at a time
   systemctl --user enable --now agent-doctor.timer   # one health report a day, on GitHub
+  systemctl --user enable --now agent-commands.timer # owner commands in GitHub comments, every 2 min
   agentctl doctor                                    # check the logins, disk, timers and queue now
   agentctl pause                                     # stop the queue, keep the usage for yourself
   agentctl resume                                    # hand it back to the agents
@@ -47,4 +49,10 @@ Intake is opt-in per issue, by label:
 An unregistered repository is registered automatically, on its detected default
 branch. Change what a new repository is registered with under "_defaults" in
 ~/.local/share/remote-agents/repositories.json.
+
+Once agent-commands.timer is on, a comment by the owner that STARTS with a slash
+verb runs it: /retry, /retry <decision>, /retry --fresh, /cancel, /status,
+/review, /pause, /resume, /help. Nothing else in a comment is ever read. The
+first pass over a repository starts its cursor at "now", so old comments are
+never replayed.
 NOTE

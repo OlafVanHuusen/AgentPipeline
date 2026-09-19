@@ -1,0 +1,19 @@
+[Unit]
+Description=Run owner commands left as GitHub issue comments
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/agentctl commands
+# One API call per watched repository, then at most a worktree rebuild. It never
+# starts an agent turn, so it can be bounded far tighter than the worker.
+TimeoutStartSec=5min
+TimeoutStopSec=10s
+KillMode=control-group
+MemoryHigh=512M
+MemoryMax=1G
+CPUQuota=50%
+TasksMax=64
+UMask=0077
+Nice=5
+Restart=no

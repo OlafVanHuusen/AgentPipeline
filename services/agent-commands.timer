@@ -1,0 +1,13 @@
+[Unit]
+Description=Look for owner commands in GitHub comments
+
+[Timer]
+# Two minutes, because the owner is standing there with a phone waiting for the
+# eyes reaction. The poll can afford ten; this cannot.
+OnBootSec=2min
+OnUnitInactiveSec=2min
+AccuracySec=30s
+Unit=agent-commands.service
+
+[Install]
+WantedBy=timers.target
