@@ -7,8 +7,8 @@ System state and the full execution detail: [NEXT-STEPS.md](NEXT-STEPS.md). Hist
 results: [HANDOFF.md](HANDOFF.md).
 
 **Hard deadline: owner leaves Monday 2026-09-21 for three weeks, with remote access to the server.**
-Items 2, 3 and 6 are built and proven on real work. Item 7 (the ghcr token) is the last thing
-standing between a merged pull request and a running app, and only the owner can do it.
+Items 2, 3 and 6 are built and proven on real work. What is left is item 7: the owner creates one
+ghcr token and merges one pull request, and an assistant session can do the rest from SSH.
 
 ---
 
@@ -230,20 +230,21 @@ is wrong for a private repository, so the token is the better answer.
 the deploy trigger: the repository's own Action builds `ghcr.io/olafvanhuusen/moodswings` and the
 `surfacedump.json` manifest lands on `main`, which is where the deployer reads it.
 
-### 7c. Turn the deployer on
+### 7c. Turn the deployer on — **not yours to do**
 
-```bash
-deployctl check     # what it would deploy, and from where — touches no Docker
-deployctl sync      # reconcile once, in the foreground, so you see it happen
-systemctl --user enable --now surfacedump-deployer.timer   # then every five minutes
-```
+This part is entirely on the Surface over SSH, so an assistant session can do it once 7a and 7b are
+done. The full instruction, with what to verify and what the likely failures are, is the **pickup
+point** in [NEXT-STEPS.md](NEXT-STEPS.md); a fresh chat saying *"the token is in and MoodSwings#4 is
+merged, bring the deployer up"* picks it up from there.
 
-MoodSwings' first start scrapes roughly 130 cards and images into its volume, which is why its
-manifest sets `health_timeout: 600`. Expect the first `sync` to sit there for a few minutes.
+In short: `deployctl check`, then `deployctl sync` once in the foreground — minutes, not seconds,
+because MoodSwings' first start scrapes roughly 130 cards into its volume and its manifest sets
+`health_timeout: 600` for exactly that — then
+`systemctl --user enable --now surfacedump-deployer.timer`.
 
 When it comes up, the deployer comments on MoodSwings#3 with the port it assigned and the exact
-Cloudflare click-path. Adding that public hostname is the last step, and until you do, the app is
-reachable only on the Surface itself.
+Cloudflare click-path. **Adding that public hostname is the last step and it is yours**; until then the
+app is reachable only on the Surface itself.
 
 Until 7a and 7c are done, nothing deploys, `apps/hello` stays unhealthy, and `agentctl doctor`
 reports a problem every day — correctly.

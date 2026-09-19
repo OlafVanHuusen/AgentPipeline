@@ -5,6 +5,10 @@ on real work. Everything here is either verified on the Surface or explicitly ma
 
 Read [TODO.md](TODO.md) first for *why* each piece exists. This file is *how*, and what is left.
 
+**Picking this up in a fresh session?** Jump to **PICKUP POINT** below. It is the next actual piece of
+work, it needs no context beyond that section, and it waits only on the owner creating one token and
+merging one pull request.
+
 **Deadline context:** the owner leaves Monday 2026-09-21 for three weeks, with remote SSH access but
 limited attention. The queue runs unattended: intake every 10 minutes, one job at a time, a bounded
 repair loop, and a daily health report on GitHub. `agentctl pause` and the timers are the master
@@ -173,10 +177,10 @@ Every line was run on the Surface on 2026-09-19.
 
 ## What is left, in priority order
 
-### 1. The three owner steps that make publishing work end to end
+### 1. Only the owner can do these two
 
-**1a. A token so the Surface can pull a private image.** github.com → Settings → Developer settings →
-**Personal access tokens → Tokens (classic)** → *Generate new token (classic)*, note `surface ghcr
+**1a. A token so the Surface can pull a private image.** github.com → Settings → Developer settings
+→ **Personal access tokens → Tokens (classic)** → *Generate new token (classic)*, note `surface ghcr
 read`, tick **`read:packages` only**, generate, then as `claudedev`:
 
 ```bash
@@ -185,49 +189,86 @@ echo '<TOKEN>' | docker login ghcr.io -u OlafVanHuusen --password-stdin
 
 It persists in `~/.docker/config.json` across reboots, and no agent job can reach it.
 
-**1b. Merge the publish pull request.** [MoodSwings#4](https://github.com/OlafVanHuusen/MoodSwings/pull/4)
-is the first. The merge is the deploy trigger: the repository's own Action builds
-`ghcr.io/olafvanhuusen/moodswings` and the manifest lands on `main`, where the deployer reads it.
+**1b. Merge the publish pull request.**
+[MoodSwings#4](https://github.com/OlafVanHuusen/MoodSwings/pull/4) is the first. The merge is the
+deploy trigger: the repository's own Action builds `ghcr.io/olafvanhuusen/moodswings` and the manifest
+lands on `main`, where the deployer reads it.
 
-**1c. Turn the deployer on.**
+Order does not matter between them: the image build uses GitHub's own `GITHUB_TOKEN`, and only the
+Surface's *pull* needs 1a.
+
+---
+
+## PICKUP POINT: bring the deployer up, once 1a and 1b are done
+
+**Everything from here is on the Surface over SSH, and an assistant session can do all of it.** The
+owner's part is finished after 1a and 1b. Starting a fresh chat with roughly *"the ghcr token is in and
+MoodSwings#4 is merged — bring the deployer up and watch the first deploy"* is enough; this section is
+the instruction.
 
 ```bash
-deployctl check                                            # what it would deploy, and from where
-deployctl sync                                             # once, in the foreground, watch it
-systemctl --user enable --now surfacedump-deployer.timer    # then continuously
+docker login ghcr.io                                                  # 1a landed if it does not prompt
+gh pr view 4 --repo OlafVanHuusen/MoodSwings --json state,mergedAt     # 1b landed?
+gh run list --repo OlafVanHuusen/MoodSwings --limit 3                  # did the image build?
+
+deployctl check     # moodswings should now appear from OlafVanHuusen/MoodSwings, not as a `wait` line
+deployctl sync      # once, in the foreground. MINUTES, not seconds - see below.
+systemctl --user enable --now surfacedump-deployer.timer
 ```
 
-MoodSwings' manifest sets `health_timeout: 600` because its first start scrapes ~130 cards and images
-into its volume, so expect that first `sync` to sit there for minutes rather than seconds.
+`deployctl sync` blocks for as long as the health check takes. MoodSwings' manifest sets
+`health_timeout: 600` because its entrypoint scrapes roughly 130 cards and images into its volume on
+the very first start, so budget up to ten minutes and do not mistake a slow first run for a hang. Watch
+it from a second connection with `deployctl status` rather than interrupting it.
 
-### 2. Watch the first real deploy
+Then verify, in this order — each step rules out a different way the new code could be wrong, and
+**none of it has ever run against Docker**:
 
-`deployctl status` shows one line per app plus a `wait` line per registered repository whose manifest
-is not on its default branch yet. What to confirm on the first app that comes up:
+1. **The image was pullable at all.** A `denied` from `sync` means 1a did not take effect for this
+   package; check `docker pull ghcr.io/olafvanhuusen/moodswings:latest` by hand.
+2. **The generated Compose file** at
+   `~/.local/share/surfacedump-deploy/generated/moodswings/compose.yml`: binds `127.0.0.1` only, names
+   the project `sd-moodswings`, mounts `${SD_DATA}/data:/app/data` and
+   `${SD_DATA}/cards:/app/public/cards`, and carries `COOKIE_SECURE` / `TRUST_PROXY` from the
+   manifest's `env`.
+3. **The volumes exist and the container could write them.**
+   `ls -la ~/.local/share/surfacedump-data/moodswings/` shows `data/` and `cards/`, and after a
+   successful first start `data/` holds the scraped card data and `app.db`. The container drops to the
+   `node` user via gosu, so a permission error here is the thing to look for.
+4. **The port** is inside 8100-8199, recorded in `deployctl status`, and
+   `curl -sI http://127.0.0.1:<port>/` answers.
+5. **The owner was told.** The deployer should have commented on
+   [MoodSwings#3](https://github.com/OlafVanHuusen/MoodSwings/issues/3) exactly once, with the assigned
+   port and the Cloudflare click-path. That comment is the only thing that tells the owner what to do
+   next, so if it is missing, find out why before anything else.
+6. **`agentctl doctor` goes green.** Both of its current failures — the disabled deployer timer and
+   `hello` being unhealthy — are the same missing token, so both should clear in this sitting.
 
-- the generated Compose file at `~/.local/share/surfacedump-deploy/generated/<slug>/compose.yml`
-  binds `127.0.0.1` only and mounts what the manifest asked for;
-- the volume directories exist under `~/.local/share/surfacedump-data/<slug>/`;
-- the health check passed inside its `health_timeout` — **MoodSwings' first start scrapes ~130 cards
-  and images**, so if that manifest did not raise the timeout well above the 90 s default, the deploy
-  will be rolled back even though the container was fine;
-- the original issue got the comment with the assigned port and the Cloudflare click-path.
+If the health check fails the deployer rolls back to the last working digest or stops the stack; it
+never leaves a broken container running. `docker compose -p sd-moodswings logs` holds the reason, and
+the likeliest reasons are the first-start scrape failing against moodiest.app or the `better-sqlite3`
+native module.
 
-### 3. Set the values for any app that waits on them
+**The last step is the owner's again:** add the public hostname in Cloudflare Zero Trust exactly as
+that comment says. Nothing is reachable from outside until they do.
+
+---
+
+### 2. Set the values for any app that waits on them
 
 `deployctl secrets <slug>` lists which names are set and which are missing, without printing a value.
 `deployctl secrets <slug> NAME=value` sets one. An app with an unset secret is **not started** and
 claims no port, so this is safe to leave until convenient — but `agentctl doctor` will keep reporting
 it, which is the intent.
 
-### 4. Controller-level memory — TODO item 1, still not built
+### 3. Controller-level memory — TODO item 1, still not built
 
 `~/.local/share/remote-agents/state/<repo-slug>/notes.md`, written only by the controller from job
 outcomes, hard-capped at ~100 lines with the oldest dropped, injected into every prompt for that
 repository under a clear "previous runs" heading. Lowest priority: the repair loop already feeds the
 reviewer's findings straight back into the author's live session, which was most of the point.
 
-### 5. Smaller things worth doing
+### 4. Smaller things worth doing
 
 - **Rotate the cloudflared tunnel token** (TODO item 0).
 - **A label for reviewing an existing pull request.** Today a review is queued automatically for a
