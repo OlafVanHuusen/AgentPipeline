@@ -248,7 +248,10 @@ Proven since: **a real deploy**. The generated Compose file, the port assignment
 and the "it is up" comment all ran against Docker, and the two bugs that surfaced are fixed.
 
 Not proven: the rollback branch (no app has gone unhealthy after a working digest), a *second* push to
-an already-deployed app, and anything being reachable through the tunnel.
+an already-deployed app, and anything being reachable through the tunnel. The middle one is worth
+testing on purpose and soon — it is how every later change to a published app reaches the Surface, and
+a redeploy that wiped a volume would be a miserable thing to discover from a distance. Steps are in
+[NEXT-STEPS.md](NEXT-STEPS.md), item 2.
 
 Still open: item 0 (rotate the tunnel token), item 1 (controller-level memory), and CI gating — a
 pull request is still reported ready without any required check having passed.

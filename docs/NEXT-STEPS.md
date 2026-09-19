@@ -176,7 +176,7 @@ Every line was run on the Surface on 2026-09-19.
   re-ups the old image. Still unit-tested only.
 - **A second push to a deployed app.** `moodswings` has been deployed once. The "new digest → recreate
   the stack, keep the volumes" path has not run against Docker, and it is the path that matters for
-  every later change to a published app.
+  every later change to a published app. Worth testing deliberately: item 2 below.
 - **Nothing is publicly reachable.** No Cloudflare hostname has been added, so no managed app has ever
   been served through the tunnel.
 - The three-round cap and the ping have unit coverage; a real third `NO-GO` has not happened.
@@ -247,22 +247,59 @@ acceptable.
 
 ---
 
-### 2. Set the values for any app that waits on them
+### 2. Test an update to a deployed app
+
+The one deploy path nobody has watched, and the one that matters for every later change to a published
+app. A first deploy and a hard pull failure have both run; **redeploying over a running stack has
+not.** Doing it on purpose, while there is attention to spare, beats finding out during the three weeks
+away.
+
+It needs a real content change on `OlafVanHuusen/MoodSwings` `main` — a rebuild of identical sources
+gives the same digest, and the deployer would correctly answer `already current` without exercising
+anything. A one-line change is enough. That is a commit in a different repository, so it waits on the
+owner's word; the tidiest version is an `agent-ready` issue, which tests the queue and the deployer in
+one go.
+
+Then watch, in order:
+
+1. The repository's own Action pushes a **new digest** to `ghcr.io/olafvanhuusen/moodswings:latest`.
+2. Within five minutes `deployctl status` reports the new digest and `HTTP 200`, and the journal line
+   is `moodswings: deployed <digest>`, not `already current`.
+3. **The volumes survived.** `~/.local/share/surfacedump-data/moodswings/data/app.db` and the 134 card
+   files are still there, with the same mtimes — the container must not re-scrape. This is the point of
+   the whole exercise: a redeploy that quietly wipes state would be the worst kind of bug to discover
+   in three weeks' time.
+4. **The port did not move** (8101), so the Cloudflare hostname keeps working.
+5. **No second comment** on MoodSwings#3. The `announced` flag in `state.json` should suppress it.
+6. `docker inspect` shows a fresh container, `restarts=0`, and the old one gone
+   (`--remove-orphans`).
+
+The rollback branch is still untested after that, and testing it honestly means deploying an image that
+fails its health check on purpose. Worth doing in the same sitting on a throwaway app rather than on
+`moodswings`: with a previous working digest recorded, the deployer should re-up the old image and say
+so, and `hello` is the natural candidate.
+
+### 3. Set the values for any app that waits on them
 
 `deployctl secrets <slug>` lists which names are set and which are missing, without printing a value.
 `deployctl secrets <slug> NAME=value` sets one. An app with an unset secret is **not started** and
 claims no port, so this is safe to leave until convenient — but `agentctl doctor` will keep reporting
 it, which is the intent.
 
-### 3. Controller-level memory — TODO item 1, still not built
+### 4. Controller-level memory — TODO item 1, still not built
 
 `~/.local/share/remote-agents/state/<repo-slug>/notes.md`, written only by the controller from job
 outcomes, hard-capped at ~100 lines with the oldest dropped, injected into every prompt for that
 repository under a clear "previous runs" heading. Lowest priority: the repair loop already feeds the
 reviewer's findings straight back into the author's live session, which was most of the point.
 
-### 4. Smaller things worth doing
+### 5. Smaller things worth doing
 
+- **`agent-doctor.timer` is installed but disabled,** so the daily 07:30 health report is not being
+  posted. It is the owner's only passive signal while away — a day with no comment is itself the
+  signal — and enabling it is `systemctl --user enable --now agent-doctor.timer`. It starts commenting
+  daily on the health issue in SurfaceDump, so it is the owner's call rather than something to switch
+  on quietly.
 - **Rotate the cloudflared tunnel token** (TODO item 0).
 - **A label for reviewing an existing pull request.** Today a review is queued automatically for a
   pull request the queue itself opened, or by hand with
