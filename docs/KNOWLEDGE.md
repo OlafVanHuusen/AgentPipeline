@@ -115,8 +115,7 @@ owner as a comment on their own issue instead.
 - **Ports in use:** 22, 139, 445, 3000 (rps-frontend), 8001/8081 (unstable-unicorns), 8080
   (rps-backend). Production is never part of a managed stack.
 - **cloudflared is a dashboard-managed token tunnel**, so hostnames are added in the Zero Trust UI,
-  not in a file. The token is visible in the process list to any local user — rotating it is still
-  open.
+  not in a file.
 - **A `gh search` can just fail.** Seen once, exit 1 on both labels with the quota untouched. The
   poll treats that as "leave existing jobs alone", never as "no labelled issues".
 
@@ -138,23 +137,14 @@ reviewer was told which round it was judging.
 ## Not proven
 
 - **The rollback branch.** No app has ever gone unhealthy *after* a working digest, which is the path
-  that re-ups the old image. Unit-tested only. Force it deliberately on `hello`, not on a real app.
-  Writing the deploy alerts exposed a defect on that path: after a rollback the stored digest was the
-  *old* one, so the next reconcile pulled the same broken image, failed, and rolled back again — an
-  app flapping down and up every five minutes. The failed digest is now recorded as `refused` and
-  skipped until a new image is pushed. Still unit-tested only.
+  that re-ups the old image. Unit-tested only. Writing the deploy alerts exposed a defect on it:
+  after a rollback the stored digest was the *old* one, so the next reconcile pulled the same broken
+  image, failed, and rolled back again — an app flapping down and up every five minutes. The failed
+  digest is now recorded as `refused` and skipped until a new image is pushed. Still unit-tested only.
 - **A deploy alert.** No deploy has ever failed, so no alert has ever been posted.
 - A real usage limit. The resume-after-cooldown path has unit coverage on both agents only.
-- **No CI gating**: a PR is reported ready without any required check having passed.
 
 ## Open
 
-Rotate the cloudflared token. Controller-level per-repository memory (`state/<repo>/notes.md`, capped,
-injected into prompts) — still unbuilt, and lower value than expected now that the repair loop feeds
-findings straight back into the author's session. A P3 on MoodSwings `public/index.html:22`: the
-spacer span moved to child 6, so `css/style.css:73-82` styles the blank instead of the `g`.
-
-One pattern worth acting on: both repair rounds were caused by a *search* miss, not weak reasoning —
-the old string appeared as `Mood&nbsp;Swings`, which a literal search for `Mood Swings` never found.
-A "search for remaining occurrences, including entity-escaped forms, and report zero" step in the
-task prompt targets that far more cheaply than a bigger model would.
+A P3 on MoodSwings `public/index.html:22`: the spacer span moved to child 6, so
+`css/style.css:73-82` styles the blank instead of the `g`.
