@@ -195,26 +195,70 @@ would need its own registry credentials and sudo. The deployer pulls for itself 
 
 ---
 
-## 7. The one manual step left — `blocked on the owner`
+## 7. The last manual steps — `waiting on the owner`
 
-Images are private on ghcr, so the Surface needs a classic PAT with **only `read:packages`**:
+Three things, in this order, and then publishing works end to end. Two of them are one line each.
+
+### 7a. A token so the Surface can pull a private image
+
+Images are private on ghcr because the repositories are. The Surface needs a classic PAT with
+**`read:packages` and nothing else**:
+
+1. github.com → Settings → Developer settings → **Personal access tokens → Tokens (classic)** →
+   *Generate new token (classic)*.
+2. Note: `surface ghcr read`. Expiration: whatever you are comfortable with — the Surface only ever
+   reads with it.
+3. Scopes: tick **`read:packages`** only. Nothing else; it does not need `repo`.
+4. Generate, copy the value.
+5. On the Surface, as `claudedev`:
+
+   ```bash
+   echo '<TOKEN>' | docker login ghcr.io -u OlafVanHuusen --password-stdin
+   ```
+
+   That writes `~/.docker/config.json` and persists across reboots. Nothing else on the host needs
+   the token, and no agent job can read it — `docker login` stores it for `claudedev`, and agent jobs
+   run with `DOCKER_HOST` pointed at a dead socket.
+
+*Only if you would rather not have a token at all:* making each package public removes the need,
+because a public image needs no credentials to pull. That also makes the image contents public, which
+is wrong for a private repository, so the token is the better answer.
+
+### 7b. Merge the publish pull request
+
+[MoodSwings#4](https://github.com/OlafVanHuusen/MoodSwings/pull/4) is the first one. Merging it is
+the deploy trigger: the repository's own Action builds `ghcr.io/olafvanhuusen/moodswings` and the
+`surfacedump.json` manifest lands on `main`, which is where the deployer reads it.
+
+### 7c. Turn the deployer on
 
 ```bash
-echo '<TOKEN>' | docker login ghcr.io -u OlafVanHuusen --password-stdin
-deployctl sync
-systemctl --user enable --now surfacedump-deployer.timer
+deployctl check     # what it would deploy, and from where — touches no Docker
+deployctl sync      # reconcile once, in the foreground, so you see it happen
+systemctl --user enable --now surfacedump-deployer.timer   # then every five minutes
 ```
 
-Until this is done nothing can deploy, `apps/hello` stays unhealthy, and `agentctl doctor` reports a
-problem every day — correctly.
+MoodSwings' first start scrapes roughly 130 cards and images into its volume, which is why its
+manifest sets `health_timeout: 600`. Expect the first `sync` to sit there for a few minutes.
+
+When it comes up, the deployer comments on MoodSwings#3 with the port it assigned and the exact
+Cloudflare click-path. Adding that public hostname is the last step, and until you do, the app is
+reachable only on the Surface itself.
+
+Until 7a and 7c are done, nothing deploys, `apps/hello` stays unhealthy, and `agentctl doctor`
+reports a problem every day — correctly.
 
 ---
 
 ## Where it stands, 2026-09-19
 
+The controller lives in `OlafVanHuusen/remoteClaudeCode` on `main`, committed as `00a85fc`, with 118
+tests.
+
 Done and proven on real subscriptions: label intake across all repositories, automatic registration
-on the detected default branch, the author→reviewer→repair loop with its cap and its ping, the
-refusal path for a repository that cannot be one container, `agentctl doctor` and the daily report.
+on the detected default branch, the author→reviewer→repair loop with its cap and its ping, the publish
+flow (a pull request in the repository being published), the refusal path for a repository that cannot
+be one container, `agentctl doctor` and the daily report.
 
 Not proven: **nothing has actually deployed yet**, because of item 7. The generated Compose file, the
 port assignment, the volume creation and the "it is up" comment are unit-tested and have never run

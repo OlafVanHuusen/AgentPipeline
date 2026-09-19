@@ -46,12 +46,13 @@ Install, both idempotent, both run for every change:
 
 ```bash
 cd ~/.local/src/remote-agents
-python3 -m unittest discover -s tests   # 116 tests, all passing as of 2026-09-19
+python3 -m unittest discover -s tests   # 118 tests, all passing as of 2026-09-19
 bash scripts/install-user.sh            # agentctl + worker, poll and doctor units
 bash scripts/install-deployer.sh        # deployctl + deployer units
 ```
 
 The agentctl tests import `fcntl`, so they only run on the server; the deployctl tests run anywhere.
+The source of truth is `OlafVanHuusen/remoteClaudeCode` on `main`, committed as `00a85fc`.
 
 Sync from Windows, including the CRLF strip that breaks shebangs and heredocs if skipped:
 
@@ -149,16 +150,22 @@ Every line was run on the Surface on 2026-09-19.
 | The repair loop, complete | the findings were published as a PR comment, the ticket requeued as `phase=repair`, the author's **own session resumed**, a second commit pushed to the **same branch**, the old review marked `stale`, a fresh review queued for the new head — and it returned **`GO`**. One pull request throughout. |
 | The three-round cap and the ping | unit-tested; a real third `NO-GO` has not happened |
 | `agentctl doctor` | ran green on both logins, the token and its scopes, disk and the enabled timers, and correctly failed on the disabled deployer timer and on `hello` being unhealthy |
+| The publish flow, as redesigned | MoodSwings#3 → [MoodSwings#4](https://github.com/OlafVanHuusen/MoodSwings/pull/4): five files in the repository being published (`Dockerfile`, `.github/workflows/surfacedump-image.yml`, `docker-entrypoint.sh`, `surfacedump.json`, `CLOUDFLARE.md`), nothing vendored, the repository registered with the deployer, the issue answered |
+| The agent choosing its own health deadline | that manifest sets `health_timeout: 600` for the first-start scrape, unprompted — the exact failure that would otherwise roll back a working container |
+| The refusal path | aoc_utils#1 → no commits, no pull request, and [an explanation on the issue](https://github.com/OlafVanHuusen/aoc_utils/issues/1) that the repository is a Ruby gem; the deployer registry untouched |
+| No attribution | the MoodSwings commits carry no `Co-Authored-By` trailer |
 | The schema migrations | ran on the live queue; historical jobs survived intact |
 
 ### Not proven
 
 - **Nothing has deployed yet.** The generated Compose file, the port assignment, the volume creation
-  and the "it is up" comment have never run against Docker, because of the token in section 1. This is
-  the single biggest gap.
-- The publish flow as redesigned — a pull request in the repository being published — was running when
-  this was written. The *old* vendoring flow did produce working artefacts (a Dockerfile, an
-  entrypoint, volumes, a manifest), so the agent side is not in doubt; the new wiring is.
+  and the "it is up" comment have never run against Docker, because of section 1. This is the single
+  biggest gap, and everything else below is small next to it.
+- **No image has been built yet either.** The generated workflow reads correctly — it pushes to
+  `ghcr.io/olafvanhuusen/moodswings`, which matches the repository name so the package auto-links and
+  `GITHUB_TOKEN` can push it — but it has never run. The `better-sqlite3` native build is the most
+  likely snag, and it will fail visibly in the Actions log if it does.
+- The three-round cap and the ping have unit coverage; a real third `NO-GO` has not happened.
 - The usage-limit resume path has unit coverage on both agents but has never met a real rate limit.
 - No CI gating: a pull request is reported ready without any required check having passed.
 
@@ -166,16 +173,32 @@ Every line was run on the Surface on 2026-09-19.
 
 ## What is left, in priority order
 
-### 1. The ghcr token — the last manual step, and only the owner can do it
+### 1. The three owner steps that make publishing work end to end
 
-Create a classic PAT with **only `read:packages`**, then as `claudedev`:
+**1a. A token so the Surface can pull a private image.** github.com → Settings → Developer settings →
+**Personal access tokens → Tokens (classic)** → *Generate new token (classic)*, note `surface ghcr
+read`, tick **`read:packages` only**, generate, then as `claudedev`:
 
 ```bash
 echo '<TOKEN>' | docker login ghcr.io -u OlafVanHuusen --password-stdin
+```
+
+It persists in `~/.docker/config.json` across reboots, and no agent job can reach it.
+
+**1b. Merge the publish pull request.** [MoodSwings#4](https://github.com/OlafVanHuusen/MoodSwings/pull/4)
+is the first. The merge is the deploy trigger: the repository's own Action builds
+`ghcr.io/olafvanhuusen/moodswings` and the manifest lands on `main`, where the deployer reads it.
+
+**1c. Turn the deployer on.**
+
+```bash
 deployctl check                                            # what it would deploy, and from where
 deployctl sync                                             # once, in the foreground, watch it
 systemctl --user enable --now surfacedump-deployer.timer    # then continuously
 ```
+
+MoodSwings' manifest sets `health_timeout: 600` because its first start scrapes ~130 cards and images
+into its volume, so expect that first `sync` to sit there for minutes rather than seconds.
 
 ### 2. Watch the first real deploy
 
