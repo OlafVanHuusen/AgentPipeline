@@ -23,8 +23,15 @@ class AgentTests(unittest.TestCase):
         self.env.start()
         app.prepare()
         self.projects = {}
+        # Reactions are a courtesy the code never checks, so the whole suite
+        # runs with the one call that makes them inert. A test about them
+        # patches it again with a recorder.
+        self.marks = patch.object(app, 'gh_quiet', return_value='[]')
+        self.marks.start()
+        app._VISIBILITY.clear()
 
     def tearDown(self):
+        self.marks.stop()
         self.env.stop()
         self.temp.cleanup()
 
@@ -282,7 +289,7 @@ class AgentTests(unittest.TestCase):
         self.assertIn('Completed locally', body)
         # The reviewer gives the go; the comment says the merge is still the owners.
         self.assertIn('Reviewer says GO', body)
-        self.assertIn('Merging stays with the repository owner', body)
+        self.assertIn('Merging is not automated', body)
         self.assertTrue(job['detail'].startswith('GO '))
 
     def test_usage_limit_requeues_the_job_and_cools_the_provider_down(self):
@@ -561,9 +568,9 @@ class AgentTests(unittest.TestCase):
         self.assertIn('no clear verdict', app.HEADLINE['UNCLEAR'])
 
     def test_review_prompt_asks_for_a_verdict_and_leaves_merging_to_the_owner(self):
-        self.assertIn('VERDICT: GO', app.REVIEW_TASK)
-        self.assertIn('VERDICT: NO-GO', app.REVIEW_TASK)
-        self.assertIn('the owner is the only one who merges', app.REVIEW_TASK)
+        self.assertIn('VERDICT: GO', app.review_task(1))
+        self.assertIn('VERDICT: NO-GO', app.review_task(1))
+        self.assertIn('owner is the only one who merges', app.review_task(1))
         self.assertIn('merge', app.IMPLEMENT_TASK)
 
     def test_top_model_runs_the_session_and_subagents_are_cheaper(self):
@@ -644,7 +651,7 @@ class AgentTests(unittest.TestCase):
              patch.object(app, 'register_for_deploy', return_value='') as registered, \
              contextlib.redirect_stdout(io.StringIO()):
             app.work_once()
-        self.assertIn('surfacedump.json', prompts[0])
+        self.assertIn(app.MANIFEST, prompts[0])
         self.assertIn('.github/workflows/' + app.PUBLISH_WORKFLOW, prompts[0])
         self.assertIn('ghcr.io/owner/oldgame', prompts[0])
         self.assertNotIn('vendor', prompts[0].lower())
@@ -875,7 +882,9 @@ class AgentTests(unittest.TestCase):
         self.assertIn('.github/workflows/' + app.PUBLISH_WORKFLOW, prompt)
         self.assertIn('ghcr.io/owner/oldgame', prompt)
         self.assertIn(app.MANIFEST, prompt)
-        self.assertIn('CLOUDFLARE.md', prompt)
+        # No CLOUDFLARE.md: the tunnel step belongs to the owner, and naming a
+        # private domain in somebody elses checkout is not the prompts job.
+        self.assertNotIn('CLOUDFLARE', prompt)
         # What it must not do, because the deployer does it.
         self.assertIn('Do NOT choose a port', prompt)
         self.assertIn('writes the Compose file itself', prompt)
@@ -887,7 +896,7 @@ class AgentTests(unittest.TestCase):
 
     def test_no_prompt_asks_for_an_attribution_line(self):
         # Both CLIs add one by default, which signs the owner's commits for them.
-        for prompt in (app.IMPLEMENT_TASK, app.REVIEW_TASK, app.REPAIR_TASK,
+        for prompt in (app.IMPLEMENT_TASK, app.review_task(1), app.REPAIR_TASK,
                        app.publish_task({'repo': 'o/r', 'id': 'a', 'kind': 'publish'}, {},
                                         'b', 'main')):
             self.assertIn('Co-Authored-By', prompt)
@@ -1091,7 +1100,11 @@ class AgentTests(unittest.TestCase):
         self.assertIn('@' + app.OWNER, body)
         self.assertIn('3 reviews, all NO-GO', body)
         self.assertIn(self.PR_URL, body)
-        self.assertIn('agentctl retry ' + author_id, body)
+        # The owner reads this on a phone, so the way out has to be a comment they
+        # can write there, not a command on a host they would have to reach first.
+        self.assertIn(app.short(author_id), body)
+        self.assertIn('`/retry`', body)
+        self.assertIn('`/retry --fresh`', body)
 
     def test_a_go_review_leaves_the_ticket_for_the_owner(self):
         author_id = self.ready_author()
@@ -1286,6 +1299,7 @@ class AgentTests(unittest.TestCase):
         self.healthy_probes()
         calls = []
         with patch.object(app, 'command', side_effect=lambda argv, *a, **k: calls.append(argv) or ''), \
+             patch.object(app, 'public_repo', return_value=False), \
              patch.object(app, 'gh_json', return_value=[{'number': 42}]), \
              contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(app.doctor(post=True), 0)
@@ -1299,6 +1313,7 @@ class AgentTests(unittest.TestCase):
         calls.clear()
         with patch.object(app, 'disk_health', return_value=(False, '0.1 GB free')), \
              patch.object(app, 'command', side_effect=lambda argv, *a, **k: calls.append(argv) or ''), \
+             patch.object(app, 'public_repo', return_value=False), \
              patch.object(app, 'gh_json', return_value=[{'number': 42}]), \
              contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(app.doctor(post=True), 1)
@@ -1339,6 +1354,466 @@ class AgentTests(unittest.TestCase):
             ok, detail = app.codex_health()
         self.assertTrue(ok)
         self.assertNotIn('a@b.c', detail)
+
+    # --- the comment command channel ---------------------------------------
+
+    def comment(self, body, number=5, comment_id=1001, repo='owner/one', login=None,
+                created='2026-09-19T10:00:00Z', pull=False):
+        kind = 'pull' if pull else 'issues'
+        return {'id': comment_id, 'body': body, 'created_at': created, 'updated_at': created,
+                'user': {'login': app.OWNER if login is None else login},
+                'issue_url': 'https://api.github.com/repos/%s/issues/%d' % (repo, number),
+                'html_url': 'https://github.com/%s/%s/%d#issuecomment-%d'
+                            % (repo, kind, number, comment_id)}
+
+    def run_commands(self, comments, repo='owner/one', dry_run=False, issue=None):
+        """One command pass with the comment feed and every gh write stubbed."""
+        with app.database() as db:
+            if app.setting(db, 'comments:since:' + repo) is None:
+                app.put_setting(db, 'comments:since:' + repo, '2026-01-01T00:00:00Z')
+        posted = []
+
+        def fake_command(argv, cwd=None, timeout=120):
+            posted.append(argv)
+            if argv[:1] == ['gh'] and 'comment' in argv:
+                return 'https://github.com/x/y/issues/1#issuecomment-9999'
+            return ''
+        def fake_gh(argv):
+            # Two things are ever read: the comment feed, and - on a retry - the
+            # issue as it stands now. Anything else is a bug in the pass.
+            if argv[:1] == ['api']:
+                self.assertIn('--paginate', argv)
+                return comments
+            if issue is None:
+                raise AssertionError('unexpected gh_json call: ' + ' '.join(argv))
+            return issue
+
+        with patch.object(app, 'gh_json', side_effect=fake_gh), \
+             patch.object(app, 'command', side_effect=fake_command), \
+             patch.object(app, 'acknowledge') as seen, \
+             contextlib.redirect_stdout(io.StringIO()) as out:
+            app.commands_once(dry_run)
+        self.posted, self.seen = posted, seen
+        return out.getvalue()
+
+    def reply_text(self):
+        paths = [c[c.index('--body-file') + 1] for c in self.posted if '--body-file' in c]
+        return '\n'.join(Path(path).read_text() for path in paths)
+
+    def test_only_a_leading_known_verb_from_the_owner_is_a_command(self):
+        self.assertEqual(app.parse_command('/retry')['verb'], 'retry')
+        self.assertEqual(app.parse_command('/again fix it')['verb'], 'retry')
+        self.assertEqual(app.parse_command('/again fix it')['text'], 'fix it')
+        # Prose that happens to contain a slash is prose.
+        self.assertIsNone(app.parse_command('see src/main.py, then /retry'))
+        self.assertIsNone(app.parse_command('/deploy it now'))
+        self.assertIsNone(app.parse_command(''))
+        multi = app.parse_command('/retry --agent codex --fresh use SQLite,\nnot Postgres')
+        self.assertEqual(multi['flags'], {'agent': 'codex', 'fresh': True})
+        # A decision is often more than one line, and the newlines are part of it.
+        self.assertEqual(multi['text'], 'use SQLite,\nnot Postgres')
+        self.assertIn('--wat', app.parse_command('/retry --wat')['error'])
+
+    def test_a_comment_from_anyone_else_is_never_a_command(self):
+        self.repository('owner/one')
+        self.issue('owner/one', 5)
+        self.run_commands([self.comment('/cancel', login='someone-else')])
+        self.assertEqual(self.jobs()[0]['status'], 'queued')
+        self.assertEqual(self.reply_text(), '')
+
+    def test_cancel_drops_queued_work_but_never_a_finished_record(self):
+        self.repository('owner/one')
+        self.issue('owner/one', 5)
+        self.run_worker()
+        self.run_commands([self.comment('/cancel')])
+        self.assertEqual(self.jobs()[0]['status'], 'report-ready')
+        self.assertIn('last ended **report-ready**', self.reply_text())
+
+    def test_a_command_runs_once_and_is_never_replayed(self):
+        self.repository('owner/one')
+        self.issue('owner/one', 5)
+        feed = [self.comment('/cancel')]
+        self.run_commands(feed)
+        self.assertEqual(self.jobs()[0]['status'], 'dropped')
+        # The same comment, still inside the API window, must not run again.
+        with app.database() as db:
+            db.execute("UPDATE jobs SET status='queued'")
+            db.commit()
+        self.run_commands(feed)
+        self.assertEqual(self.jobs()[0]['status'], 'queued')
+
+    def test_the_channel_never_reads_its_own_reply_as_a_command(self):
+        self.repository('owner/one')
+        self.issue('owner/one', 5)
+        self.run_commands([self.comment('/status')])
+        body = self.reply_text()
+        self.assertTrue(body.startswith(app.COMMAND_SIGNATURE))
+        # gh writes the reply as the owner too, so it must never look like a verb.
+        self.assertIsNone(app.parse_command(body))
+        with app.database() as db:
+            own = db.execute('SELECT status FROM commands WHERE comment_id=9999').fetchone()
+        self.assertEqual(own['status'], 'self')
+
+    def test_first_sight_of_a_repository_ignores_everything_older_than_now(self):
+        self.repository('owner/one')
+        self.issue('owner/one', 5)
+        with patch.object(app, 'gh_json', side_effect=AssertionError('must not fetch')), \
+             contextlib.redirect_stdout(io.StringIO()) as out:
+            app.commands_once()
+        self.assertIn('watching comments from now on', out.getvalue())
+        self.assertEqual(self.jobs()[0]['status'], 'queued')
+
+    def test_a_failed_comment_read_leaves_the_cursor_where_it_was(self):
+        self.repository('owner/one')
+        self.issue('owner/one', 5)
+        with app.database() as db:
+            app.put_setting(db, 'comments:since:owner/one', '2026-01-01T00:00:00Z')
+        with patch.object(app, 'gh_json', side_effect=RuntimeError('gh api failed')), \
+             contextlib.redirect_stdout(io.StringIO()) as out:
+            app.commands_once()
+        self.assertIn('cursor left alone', out.getvalue())
+        with app.database() as db:
+            self.assertEqual(app.setting(db, 'comments:since:owner/one'), '2026-01-01T00:00:00Z')
+
+    def test_retry_with_a_sentence_puts_the_decision_last_in_the_next_prompt(self):
+        self.repository('owner/one')
+        self.issue('owner/one', 5)
+        self.run_worker()
+        edited = self.issue_stub('owner/one', 5, body='Change hello')
+        self.run_commands([self.comment('/retry use SQLite, not Postgres')], issue=edited)
+        job = self.jobs()[0]
+        self.assertEqual(job['status'], 'queued')
+        self.assertEqual(app.payload_of(job)['addendum'], 'use SQLite, not Postgres')
+        prompts = []
+
+        def watched(argv, prompt, *rest, **kwargs):
+            prompts.append(prompt)
+            return self.fake_agent(argv, prompt, *rest, **kwargs)
+
+        with patch.object(app, 'require_auth'), \
+             patch.object(app, 'execute_agent', side_effect=watched), \
+             patch.object(app, 'command', side_effect=self.intercept()), \
+             contextlib.redirect_stdout(io.StringIO()):
+            app.work_once()
+        self.assertIn('OWNER FOLLOW-UP', prompts[0])
+        self.assertIn('use SQLite, not Postgres', prompts[0])
+        # Last word in the prompt, after the ticket it overrules.
+        self.assertGreater(prompts[0].index('OWNER FOLLOW-UP'), prompts[0].index('Change hello'))
+
+    def test_a_follow_up_survives_the_issue_being_re_read(self):
+        self.repository('owner/one')
+        self.issue('owner/one', 5)
+        self.run_worker()
+        issue = self.issue_stub('owner/one', 5)
+        self.run_commands([self.comment('/retry drop the worker')], issue=issue)
+        # A later retry re-reads the issue, and the decision is not part of it.
+        with patch.object(app, 'gh_json', return_value=issue), \
+             contextlib.redirect_stdout(io.StringIO()):
+            app.retry(self.jobs()[0]['id'])
+        self.assertEqual(app.payload_of(self.jobs()[0])['addendum'], 'drop the worker')
+
+    def test_a_retry_while_the_worker_holds_the_lock_waits_instead_of_failing(self):
+        self.repository('owner/one')
+        self.issue('owner/one', 5)
+        self.run_worker()
+        with app.lock('worker'):
+            self.run_commands([self.comment('/retry try again')])
+        self.assertIn('as soon as the worker is free', self.reply_text())
+        with app.database() as db:
+            row = db.execute('SELECT status FROM commands WHERE comment_id=1001').fetchone()
+        self.assertEqual(row['status'], 'deferred')
+        # The instruction is already saved, so the deferred run carries it.
+        self.assertEqual(app.payload_of(self.jobs()[0])['addendum'], 'try again')
+        self.run_commands([], issue=self.issue_stub('owner/one', 5))
+        self.assertEqual(self.jobs()[0]['status'], 'queued')
+        with app.database() as db:
+            row = db.execute('SELECT status FROM commands WHERE comment_id=1001').fetchone()
+        self.assertEqual(row['status'], 'done')
+
+    def test_a_publish_comment_answers_the_issue_that_asked_not_the_one_published(self):
+        self.repository('owner/one')
+        gh = self.gh(issues={(app.PUBLISH_REPO, 12):
+                             self.issue_stub(app.PUBLISH_REPO, 12,
+                                             'publish https://github.com/owner/one')},
+                     repos={'owner/one': self.repo_stub('owner/one')})
+        with patch.object(app, 'gh_json', side_effect=gh), contextlib.redirect_stdout(io.StringIO()):
+            app.enqueue(app.PUBLISH_REPO, 12, 'publish')
+        with app.database() as db:
+            # Issue 12 of the repository being PUBLISHED is somebody else's ticket.
+            self.assertIsNone(app.job_for(db, 'owner/one', 12))
+            self.assertIsNotNone(app.job_for(db, app.PUBLISH_REPO, 12))
+
+    def test_status_and_help_change_nothing(self):
+        self.repository('owner/one')
+        self.issue('owner/one', 5)
+        self.run_commands([self.comment('/status', comment_id=1),
+                           self.comment('/help', comment_id=2)])
+        self.assertEqual(self.jobs()[0]['status'], 'queued')
+        body = self.reply_text()
+        self.assertIn('queued', body)
+        self.assertIn('/retry <decision>', body)
+
+    def test_pause_and_resume_from_a_comment_move_the_same_switch(self):
+        self.repository('owner/one')
+        self.issue('owner/one', 5)
+        self.run_commands([self.comment('/pause 90m')])
+        with app.database() as db:
+            self.assertIsNotNone(app.blocked_until(db, 'claude'))
+        self.run_commands([self.comment('/resume', comment_id=1002,
+                                        created='2026-09-19T11:00:00Z')])
+        with app.database() as db:
+            self.assertIsNone(app.blocked_until(db, 'claude'))
+
+    def test_review_from_a_comment_judges_the_head_the_branch_has_now(self):
+        author_id = self.ready_author()
+        head = 'b' * 40
+        pr = dict(self.pr_stub(head, 'a' * 40), number=7)
+        self.run_commands([self.comment('/review', number=7, pull=True)], issue=pr)
+        review = next(job for job in self.jobs() if job['kind'] == 'review')
+        self.assertEqual((review['number'], review['revision'], review['status']),
+                         (7, head, 'queued'))
+        # Linked to the ticket, so a NO-GO still reaches the worktree that wrote it.
+        self.assertEqual(app.payload_of(review)['parent'], author_id)
+
+    def test_a_command_on_an_untracked_issue_says_so_and_touches_nothing(self):
+        self.repository('owner/one')
+        self.run_commands([self.comment('/retry', number=99)])
+        self.assertIn('no job for owner/one#99', self.reply_text())
+
+    def test_a_dry_run_moves_no_cursor_and_runs_nothing(self):
+        self.repository('owner/one')
+        self.issue('owner/one', 5)
+        out = self.run_commands([self.comment('/cancel')], dry_run=True)
+        self.assertIn('would run /cancel', out)
+        self.assertEqual(self.jobs()[0]['status'], 'queued')
+        with app.database() as db:
+            self.assertEqual(app.setting(db, 'comments:since:owner/one'), '2026-01-01T00:00:00Z')
+
+    def test_retry_fresh_closes_the_pull_request_before_rebuilding(self):
+        self.repository('owner/one')
+        self.issue('owner/one', 5)
+        self.run_worker()
+        with app.database() as db:
+            db.execute('UPDATE jobs SET pr=?', (self.PR_URL,))
+            db.commit()
+        self.run_commands([self.comment('/retry --fresh start over')],
+                          issue=self.issue_stub('owner/one', 5))
+        closed = [c for c in self.posted if c[:3] == ['gh', 'pr', 'close']]
+        self.assertEqual(closed[0][3:], [self.PR_URL, '--delete-branch'])
+        self.assertEqual(self.jobs()[0]['status'], 'queued')
+
+    def test_retry_clears_the_repair_phase_it_can_no_longer_serve(self):
+        author_id = self.ready_author()
+        with app.database() as db:
+            db.execute("UPDATE jobs SET status='blocked',phase='repair',reviews=3 WHERE id=?",
+                       (author_id,))
+            db.commit()
+        with patch.object(app, 'gh_json', return_value=self.issue_stub('owner/one', 5)), \
+             contextlib.redirect_stdout(io.StringIO()):
+            app.retry(author_id)
+        job = self.jobs()[0]
+        # Left in 'repair', the next worker pass would look for the worktree that
+        # this retry just deleted, and block the ticket a second time.
+        self.assertEqual((job['status'], job['phase'], job['reviews']), ('queued', '', 0))
+
+    def test_a_refusal_mentions_the_owner_and_offers_the_way_back(self):
+        self.repository('owner/library')
+        gh = self.gh(issues={('owner/library', 8): self.issue_stub('owner/library', 8)},
+                     repos={'owner/library': self.repo_stub('owner/library')})
+        with patch.object(app, 'gh_json', side_effect=gh), contextlib.redirect_stdout(io.StringIO()):
+            app.enqueue('owner/library', 8, 'publish')
+
+        def refuses(argv, prompt, work, run, timeout, env=None):
+            report = 'This is a Ruby gem with no HTTP server. Nothing was committed.'
+            (run / 'result.md').write_text(report)
+            (run / 'agent.log').write_text(json.dumps(
+                {'is_error': False, 'subtype': 'success', 'result': report}))
+            return 0
+
+        with patch.object(app, 'require_auth'), \
+             patch.object(app, 'execute_agent', side_effect=refuses), \
+             patch.object(app, 'pull_request_for', return_value=''), \
+             patch.object(app, 'gh_json', side_effect=gh), \
+             patch.object(app, 'command', side_effect=self.intercept()), \
+             patch.object(app, 'register_for_deploy'), \
+             patch.object(app, 'mark_blocked') as labelled, \
+             contextlib.redirect_stdout(io.StringIO()):
+            app.work_once()
+        comment = self.gh_calls('gh', 'issue', 'comment')[0]
+        body = comment[comment.index('--body') + 1]
+        # A refusal is a successful run, so nothing else would ever reach them.
+        self.assertIn('@' + app.OWNER, body)
+        self.assertIn('/retry <your decision>', body)
+        labelled.assert_called_once_with('owner/library', 8)
+        # ...but the job is not 'blocked', or the daily report would cry wolf.
+        self.assertEqual(self.jobs()[0]['status'], 'report-ready')
+
+
+    def test_the_reviewer_is_told_which_round_it_is_judging(self):
+        author_id = self.ready_author()
+        with app.database() as db:
+            db.execute('UPDATE jobs SET reviews=2 WHERE id=?', (author_id,))
+            db.commit()
+            author = db.execute('SELECT * FROM jobs WHERE id=?', (author_id,)).fetchone()
+            cfg = dict(app.project('owner/one'), reviewer='codex', auto_review=True)
+            with patch.object(app, 'gh_json', return_value=self.pr_stub('a' * 40, 'b' * 40)):
+                note = app.queue_review(db, author, cfg, self.PR_URL)
+            review = db.execute("SELECT payload FROM jobs WHERE kind='review' "
+                                'ORDER BY created DESC LIMIT 1').fetchone()
+        self.assertIn('queued for', note)
+        # Two NO-GO rounds are behind this ticket, so this review is the third -
+        # and the third is the one whose verdict ends it.
+        self.assertEqual(json.loads(review['payload'])['round'], 3)
+        prompt = app.review_task(3)
+        self.assertIn('review round 3 of at most 3', prompt)
+        self.assertIn('on round 3 withhold the go', prompt)
+
+    def test_a_retried_ticket_wears_the_queued_mark_again(self):
+        self.repository('owner/one')
+        self.issue('owner/one', 5)
+        job_id = self.jobs()[0]['id']
+        with app.database() as db:
+            db.execute("UPDATE jobs SET status='blocked' WHERE id=?", (job_id,))
+            db.commit()
+        calls, recording = self.reaction_calls()
+        issue = patch.object(app, 'gh_json', return_value=self.issue_stub('owner/one', 5))
+        with recording, issue, patch.object(app, 'clear_blocked') as cleared:
+            with contextlib.redirect_stdout(io.StringIO()):
+                app.retry(job_id)
+        posted = [call for call in calls if call[1:3] == ['--method', 'POST']]
+        self.assertEqual([call[-1] for call in posted], ['content=eyes'])
+        # And the label that said it stopped comes off with the mark that said so.
+        cleared.assert_called_once_with('owner/one', 5)
+
+    def test_the_bar_for_a_go_is_what_the_issue_asked_not_perfection(self):
+        prompt = app.review_task(1)
+        self.assertIn('review round 1 of at most 3', prompt)
+        self.assertIn('does not have to be exhaustive', prompt)
+        self.assertNotIn('correct and complete', prompt)
+        # The braces are spent by then, so nothing downstream can trip over one.
+        self.assertNotIn('{', prompt)
+
+    # --- lifecycle reactions -------------------------------------------------
+
+    def reaction_calls(self, existing=()):
+        """A recording `gh_quiet`, and the list of what it was asked to do."""
+        calls = []
+
+        def record(argv):
+            calls.append(argv)
+            return json.dumps(list(existing)) if len(argv) == 2 else ''
+
+        return calls, patch.object(app, 'gh_quiet', side_effect=record)
+
+    def test_a_reaction_replaces_the_mark_the_ticket_was_wearing(self):
+        mine = {'id': 7, 'content': 'eyes', 'user': {'login': app.OWNER}}
+        theirs = {'id': 9, 'content': 'rocket', 'user': {'login': 'someone-else'}}
+        calls, recording = self.reaction_calls([mine, theirs])
+        with recording:
+            app.react('owner/one', 5, 'running')
+        path = '/repos/owner/one/issues/5/reactions'
+        self.assertIn(['api', '--method', 'DELETE', path + '/7'], calls)
+        self.assertIn(['api', '--method', 'POST', path, '-f', 'content=rocket'], calls)
+        # A reaction left by anybody else stays where it is, whatever it says.
+        self.assertNotIn(['api', '--method', 'DELETE', path + '/9'], calls)
+
+    def test_the_mark_a_ticket_already_wears_is_left_alone(self):
+        mine = {'id': 7, 'content': 'rocket', 'user': {'login': app.OWNER}}
+        calls, recording = self.reaction_calls([mine])
+        with recording:
+            app.react('owner/one', 5, 'running')
+        self.assertEqual([call for call in calls if '--method' in call], [])
+
+    def test_clearing_a_ticket_takes_off_only_what_the_runner_put_on(self):
+        mine = {'id': 7, 'content': 'hooray', 'user': {'login': app.OWNER}}
+        heart = {'id': 8, 'content': 'heart', 'user': {'login': app.OWNER}}
+        calls, recording = self.reaction_calls([mine, heart])
+        with recording:
+            app.react('owner/one', 5, None)
+        path = '/repos/owner/one/issues/5/reactions'
+        self.assertIn(['api', '--method', 'DELETE', path + '/7'], calls)
+        # A heart is outside the vocabulary, so the runner never put it there.
+        self.assertNotIn(['api', '--method', 'DELETE', path + '/8'], calls)
+        self.assertEqual([call for call in calls if 'POST' in call], [])
+
+    def test_an_issue_whose_reactions_cannot_be_read_costs_nothing(self):
+        with patch.object(app, 'gh_quiet', return_value=''):
+            app.react('owner/one', 5, 'queued')
+
+    def test_intake_marks_every_ticket_it_queues_as_seen(self):
+        calls, recording = self.reaction_calls()
+        with recording:
+            self.run_poll(self.poll_world())
+        posted = [call for call in calls if call[1:3] == ['--method', 'POST']]
+        self.assertEqual(sorted(call[3] for call in posted),
+                         ['/repos/owner/app-repo/issues/7/reactions',
+                          '/repos/owner/oldgame/issues/4/reactions'])
+        self.assertEqual({call[-1] for call in posted}, {'content=eyes'})
+
+    # --- how much of the host a comment is allowed to name -------------------
+
+    def test_a_status_keeps_the_run_id_and_never_a_path_on_the_host(self):
+        detail = ('/home/somebody/.local/share/remote-agents/runs/3468b4ecaee4461e/result.md '
+                  'pr=https://github.com/owner/one/pull/3')
+        summary = app.without_paths(detail)
+        self.assertIn('run 3468b4ecaee4461e', summary)
+        self.assertIn('pr=https://github.com/owner/one/pull/3', summary)
+        self.assertNotIn('/home/', summary)
+        self.assertNotIn('.local', summary)
+
+    def test_a_public_repository_is_told_where_a_ticket_stands_and_no_more(self):
+        self.repository('owner/one')
+        self.issue('owner/one', 5)
+        with app.database() as db:
+            db.execute("UPDATE jobs SET detail=?,pr=?",
+                       ('/home/somebody/runs/abcdef12/result.md',
+                        'https://github.com/owner/one/pull/3'))
+            db.commit()
+        job = self.jobs()[0]
+        full, brief = app.job_summary(job), app.job_summary(job, brief=True)
+        self.assertIn('run abcdef12', full)
+        self.assertNotIn('/home/', full)
+        self.assertNotIn('result.md', brief)
+        # What is left still says what is happening to the ticket.
+        self.assertIn(job['status'], brief)
+        self.assertIn('https://github.com/owner/one/pull/3', brief)
+
+    def test_a_public_repository_is_not_shown_the_queue_wide_commands(self):
+        with patch.object(app, 'public_repo', return_value=False):
+            private = app.command_help('owner/one')
+        with patch.object(app, 'public_repo', return_value=True):
+            public = app.command_help('owner/one')
+        self.assertIn('/pause', private)
+        self.assertNotIn('/pause', public)
+        self.assertNotIn('/resume', public)
+        # The verbs that are about this one ticket are the point, and they stay.
+        self.assertIn('/retry', public)
+        self.assertIn('/status', public)
+
+    def test_a_repository_that_cannot_be_read_counts_as_public(self):
+        app._VISIBILITY.clear()
+        with patch.object(app, 'gh_json', side_effect=RuntimeError('no such repository')):
+            self.assertTrue(app.public_repo('owner/unknown'))
+
+    def test_the_daily_report_is_not_posted_from_a_public_repository(self):
+        held = [patch.object(app, 'health_report', return_value=(True, ['ok   everything'])),
+                patch.object(app, 'public_repo', return_value=True),
+                patch.object(app, 'command'),
+                contextlib.redirect_stdout(io.StringIO())]
+        with contextlib.ExitStack() as stack:
+            posted = [stack.enter_context(one) for one in held][2]
+            code = app.doctor(post=True)
+        self.assertEqual(code, 1)
+        posted.assert_not_called()
+
+    def test_a_job_id_is_found_by_the_eight_characters_a_comment_shows(self):
+        self.repository('owner/one')
+        self.issue('owner/one', 5)
+        job_id = self.jobs()[0]['id']
+        with app.database() as db:
+            self.assertEqual(app.find_job(db, app.short(job_id))['id'], job_id)
+            self.assertEqual(app.find_job(db, job_id)['id'], job_id)
+            self.assertIsNone(app.find_job(db, 'nothinglikeit'))
 
 
 if __name__ == '__main__':
