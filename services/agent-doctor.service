@@ -1,0 +1,19 @@
+[Unit]
+Description=Check the agent logins, disk, timers and queue, and report
+After=network-online.target
+
+[Service]
+Type=oneshot
+# --post appends one comment a day to the health issue in SurfaceDump, whether
+# or not anything is wrong: a day with no comment is itself the signal.
+ExecStart=%h/.local/bin/agentctl doctor --post
+TimeoutStartSec=5min
+TimeoutStopSec=10s
+KillMode=control-group
+MemoryHigh=256M
+MemoryMax=512M
+CPUQuota=25%
+TasksMax=64
+UMask=0077
+Nice=15
+Restart=no

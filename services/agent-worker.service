@@ -1,0 +1,16 @@
+[Unit]
+Description=Process one queued development or review job
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/agentctl work-once
+TimeoutStartSec=95min
+TimeoutStopSec=10s
+KillMode=control-group
+MemoryHigh=2G
+MemoryMax=3G
+CPUQuota=100%
+TasksMax=256
+UMask=0077
+Nice=10
+Restart=no

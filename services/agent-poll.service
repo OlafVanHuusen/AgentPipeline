@@ -1,0 +1,21 @@
+[Unit]
+Description=Queue agent work from labelled GitHub issues
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/agentctl poll
+# Registering a newly discovered repository clones it, and one poll can find
+# several at once; a blobless clone of the largest repository takes minutes.
+TimeoutStartSec=40min
+TimeoutStopSec=10s
+KillMode=control-group
+# Intake searches, clones and inserts rows. It never starts an agent turn, so it
+# is bounded well below the worker.
+MemoryHigh=1G
+MemoryMax=2G
+CPUQuota=50%
+TasksMax=128
+UMask=0077
+Nice=10
+Restart=no

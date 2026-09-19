@@ -1,0 +1,11 @@
+[Unit]
+Description=Check the agent queue and resume work after a usage-limit cooldown
+
+[Timer]
+OnBootSec=5min
+OnUnitInactiveSec=10min
+AccuracySec=1min
+Unit=agent-worker.service
+
+[Install]
+WantedBy=timers.target

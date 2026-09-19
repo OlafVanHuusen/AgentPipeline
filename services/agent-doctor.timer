@@ -1,0 +1,14 @@
+[Unit]
+Description=Daily health report from the Surface agent worker
+
+[Timer]
+# Early morning local time, so the report is waiting rather than interrupting.
+OnCalendar=*-*-* 07:30
+# A host that was asleep or offline at 07:30 still reports once it is back, which
+# is what keeps "no comment today" meaning something.
+Persistent=true
+AccuracySec=5min
+Unit=agent-doctor.service
+
+[Install]
+WantedBy=timers.target

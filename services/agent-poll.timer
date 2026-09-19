@@ -1,0 +1,13 @@
+[Unit]
+Description=Look for issues labelled agent-ready or agent-publish
+
+[Timer]
+# Kept separate from agent-worker.timer on purpose: intake keeps filling the
+# queue while the worker is paused, and a failing poll is visible on its own.
+OnBootSec=4min
+OnUnitInactiveSec=10min
+AccuracySec=1min
+Unit=agent-poll.service
+
+[Install]
+WantedBy=timers.target

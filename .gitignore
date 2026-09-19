@@ -1,7 +1,4 @@
-node_modules/
-.env
-.env.*
-*.pem
-*.key
+__pycache__/
+*.py[cod]
+# Git Bash on Windows drops these next to the repo when a shell dies.
 *.stackdump
-ssh_*.py

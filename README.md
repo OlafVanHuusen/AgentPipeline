@@ -1,5 +1,9 @@
 # Remote Claude Code Server
 
+**Current setup:** [Shared Codex + Claude getting started guide](docs/GETTING-STARTED.md). The new user-level tools support multiple repositories and a manually dispatched ticket/review queue. The legacy setup below is retained for reference; use the new guide for current installation and status.
+
+> **Isolation correction (2026-09-16):** This is the legacy host-based setup. It is not a sandbox for a server that also runs production websites: `setup.sh` grants access to the host Docker daemon, and the service bypasses Claude's permission checks. Do not use this setup unchanged on the production host. See [the development and deployment plan](docs/REMOTE-DEVELOPMENT-PLAN.md) for the proposed Codex + Claude environment and migration steps. No server migration has been performed.
+
 Run Claude Code as an always-on remote server on a Linux machine. Control it from your phone via the Claude app, claude.ai/code, or SSH into it for the full CLI experience.
 
 ## Architecture
@@ -11,7 +15,7 @@ Phone (on vacation)
   └─ SSH (Termux/Blink) → Server (full CLI Claude Code)
 
 Server (Ubuntu)
-  ├─ claudedev user (no sudo, sandboxed)
+  ├─ claudedev user (no sudo, but host Docker access)
   │   ├─ ~/workspace (all projects)
   │   ├─ nvm + Node.js 22 / pnpm
   │   ├─ SSH key for GitHub access
@@ -140,7 +144,7 @@ Restart:
 sudo -iu claudedev bash -c "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$DEVUID/bus systemctl --user restart claude-remote"
 ```
 
-The service auto-restarts on crash (10s delay). The `--permission-mode bypassPermissions` flag allows Claude to execute tools without manual approval — safe because `claudedev` is already sandboxed (no sudo, own home dir only).
+The service auto-restarts on crash (10s delay). The `--permission-mode bypassPermissions` flag allows Claude to execute tools without manual approval. This user is not isolated from the host: its Docker access can provide host control. Restarting the service also does not guarantee an interrupted task resumes.
 
 ## Gotchas we hit during setup
 
@@ -153,10 +157,10 @@ The service auto-restarts on crash (10s delay). The `--permission-mode bypassPer
 
 ## Security model
 
-- `claudedev` has **no sudo access** — can only write to its own home directory
-- Docker access is granted via group membership (can run containers but not modify the host)
-- `--permission-mode bypassPermissions` only applies within the sandboxed user context
-- Tailscale provides encrypted, authenticated network access — no ports exposed to the public internet
+- `claudedev` has **no sudo access**, but ordinary Unix permissions alone do not restrict it to its home directory.
+- Docker group membership permits control of the host Docker daemon, including containers that mount and modify host files. See [Docker's security documentation](https://docs.docker.com/engine/security/).
+- `--permission-mode bypassPermissions` disables agent approval checks; it does not create an OS sandbox.
+- Tailscale provides encrypted remote connectivity. Access policies and host firewall rules are still needed; binding previews to `0.0.0.0` can expose them on other interfaces.
 - SSH key auth (no passwords over the wire)
 
 ## Files

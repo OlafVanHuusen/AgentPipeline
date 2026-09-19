@@ -1,0 +1,11 @@
+[Unit]
+Description=Check SurfaceDump for merged app changes
+
+[Timer]
+OnBootSec=3min
+OnUnitInactiveSec=5min
+AccuracySec=30s
+Unit=surfacedump-deployer.service
+
+[Install]
+WantedBy=timers.target
