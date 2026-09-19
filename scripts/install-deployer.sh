@@ -8,6 +8,10 @@ mkdir -p "$install_dir" "$HOME/.local/bin" "$HOME/.config/systemd/user"
 install -m 644 "$source_dir/deployctl.py" "$install_dir/deployctl.py"
 cat > "$HOME/.local/bin/deployctl" <<'EOF'
 #!/usr/bin/env bash
+# gh must be found however this is invoked. The systemd user manager's PATH does
+# not include ~/.local/bin, so without this every timer run skipped the manifest
+# of every registered repository with "No such file or directory: 'gh'".
+export PATH="$HOME/.local/bin:$PATH"
 exec python3 "$HOME/.local/lib/remote-agents/deployctl.py" "$@"
 EOF
 chmod 755 "$HOME/.local/bin/deployctl"

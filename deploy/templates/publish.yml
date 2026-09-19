@@ -28,6 +28,12 @@ jobs:
             list='["${{ github.event.inputs.app }}"]'
           elif [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             list=$(ls apps | jq -R . | jq -sc .)
+          elif [ "${{ github.event.created }}" = "true" ] || [ "${{ github.event.before }}" = "0000000000000000000000000000000000000000" ]; then
+            # The push created the branch, so there is no earlier commit to diff
+            # against: git answers `fatal: bad object 0000000` and, without this
+            # branch, the first push of a repository silently builds nothing.
+            # Every app is new here.
+            list=$(ls apps | jq -R . | jq -sc .)
           else
             list=$(git diff --name-only ${{ github.event.before }} ${{ github.sha }} \
                    | grep '^apps/' | cut -d/ -f2 | sort -u | jq -R . | jq -sc .)

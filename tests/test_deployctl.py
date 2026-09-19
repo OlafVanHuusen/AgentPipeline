@@ -431,6 +431,32 @@ class VolumeTests(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(parent.stat().st_mode), 0o711)
             self.assertEqual(stat.S_IMODE((parent / 'data').stat().st_mode), 0o777)
 
+    @unittest.skipUnless(os.name == 'posix', 'uid and chmod semantics')
+    def test_a_volume_the_container_took_over_is_left_alone(self):
+        # The real failure: MoodSwings' entrypoint chowns its mount to the uid it
+        # drops to, so from the second reconcile on this account no longer owns
+        # the directory and chmod is EPERM. The mode is already right, so there is
+        # nothing to do - and an exception here ended the whole reconcile, before
+        # any other app was even looked at.
+        apps, _ = self.declare(volumes=['data'])
+        app.ensure_volumes(apps[0])
+        with patch.object(Path, 'chmod', side_effect=PermissionError(1, 'Operation not permitted')):
+            app.ensure_volumes(apps[0])
+        self.assertEqual(stat.S_IMODE((self.data / 'dash' / 'data').stat().st_mode), 0o777)
+
+    @unittest.skipUnless(os.name == 'posix', 'uid and chmod semantics')
+    def test_a_mode_this_account_owns_and_cannot_fix_is_one_app_failing(self):
+        # Not the case above: the directory is ours, the mode is wrong, and the
+        # chmod failed anyway. That is worth reporting - as a RuntimeError, which
+        # sync already turns into one app's failure line.
+        apps, _ = self.declare(volumes=['data'])
+        volume = app.ensure_volumes(apps[0]) / 'data'
+        volume.chmod(0o755)
+        with patch.object(Path, 'chmod', side_effect=PermissionError(1, 'Operation not permitted')):
+            with self.assertRaises(RuntimeError) as caught:
+                app.ensure_volumes(apps[0])
+        self.assertIn('cannot set mode 777', str(caught.exception))
+
     def test_compose_is_given_the_data_directory(self):
         apps, _ = self.declare(volumes=['data'])
         calls = []

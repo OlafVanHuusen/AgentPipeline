@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -167,12 +168,32 @@ def ensure_volumes(app):
     parent = data_dir(app['slug'])
     for path, mode in ((data_home(), 0o711), (parent, 0o711)):
         path.mkdir(parents=True, exist_ok=True)
-        path.chmod(mode)
+        set_mode(path, mode)
     for name in app.get('volume_names') or []:
         volume = parent / name
         volume.mkdir(exist_ok=True)
-        volume.chmod(0o777)
+        set_mode(volume, 0o777)
     return parent
+
+
+def set_mode(path, mode):
+    """Give `path` `mode`, unless a container has already taken it over.
+
+    An entrypoint that chowns its mount to the uid it drops to leaves the
+    directory owned by another account, and chmod is then EPERM on every later
+    reconcile even though nothing is wrong: the container owns the directory it
+    writes. Only a mode this account could fix and did not is an error, and it is
+    a RuntimeError so one volume cannot end the whole reconcile.
+    """
+    info = path.stat()
+    if stat.S_IMODE(info.st_mode) == mode:
+        return
+    try:
+        path.chmod(mode)
+    except OSError as error:
+        if os.name == 'posix' and info.st_uid != os.getuid():
+            return
+        raise RuntimeError(f'cannot set mode {mode:o} on {path}: {error}')
 
 
 def registry_path():
@@ -553,7 +574,7 @@ def sync():
     for app in apps:
         try:
             lines.append(reconcile(app, known))
-        except (RuntimeError, subprocess.TimeoutExpired) as error:
+        except (RuntimeError, OSError, subprocess.TimeoutExpired) as error:
             # Keep any known-good digest so a later run can still roll back to it,
             # and keep the reason where `status` will show it.
             known[app['slug']] = {**known.get(app['slug'], {}), 'port': app['port'],
