@@ -1,13 +1,15 @@
 # Next steps — execution detail
 
-Rewritten 2026-09-19, after the publish flow was redesigned and steps A, B and C were built and run
-on real work. Everything here is either verified on the Surface or explicitly marked as unverified.
+Rewritten 2026-09-19, and updated the same evening after **the first real deploy**: the ghcr token
+went in, MoodSwings#4 was merged, and `moodswings` came up on the Surface. Everything here is either
+verified on the Surface or explicitly marked as unverified.
 
 Read [TODO.md](TODO.md) first for *why* each piece exists. This file is *how*, and what is left.
 
-**Picking this up in a fresh session?** Jump to **PICKUP POINT** below. It is the next actual piece of
-work, it needs no context beyond that section, and it waits only on the owner creating one token and
-merging one pull request.
+**Picking this up in a fresh session?** The owner's queue and the deployer are both running. The one
+thing waiting on a human is the Cloudflare hostname in **What is left**, item 1. Two bugs that only
+a real deploy could expose were found and fixed in the same sitting; see **The first deploy** below
+before changing anything in `deployctl.py`.
 
 **Deadline context:** the owner leaves Monday 2026-09-21 for three weeks, with remote SSH access but
 limited attention. The queue runs unattended: intake every 10 minutes, one job at a time, a bounded
@@ -50,13 +52,14 @@ Install, both idempotent, both run for every change:
 
 ```bash
 cd ~/.local/src/remote-agents
-python3 -m unittest discover -s tests   # 118 tests, all passing as of 2026-09-19
+python3 -m unittest discover -s tests   # 120 tests, all passing as of 2026-09-19
 bash scripts/install-user.sh            # agentctl + worker, poll and doctor units
 bash scripts/install-deployer.sh        # deployctl + deployer units
 ```
 
 The agentctl tests import `fcntl`, so they only run on the server; the deployctl tests run anywhere.
-The source of truth is `OlafVanHuusen/remoteClaudeCode` on `main`, committed as `00a85fc`.
+The source of truth is `OlafVanHuusen/remoteClaudeCode` on `main`. The server was last synced from
+it on 2026-09-19 at 13:40 CEST, with **120 tests passing there**.
 
 Sync from Windows, including the CRLF strip that breaks shebangs and heredocs if skipped:
 
@@ -72,12 +75,12 @@ tar czf - agentctl.py deployctl.py scripts services tests deploy \
 systemctl --user enable --now agent-poll.timer             # intake, every 10 min      ENABLED
 systemctl --user enable --now agent-worker.timer           # one job at a time         ENABLED
 systemctl --user enable --now agent-doctor.timer           # daily 07:30 report        installed
-systemctl --user enable --now surfacedump-deployer.timer   # app reconcile, 5 min      DISABLED
+systemctl --user enable --now surfacedump-deployer.timer   # app reconcile, 5 min      ENABLED
 ```
 
-The deployer timer is deliberately off: without the ghcr token every pull of a private image fails, so
-it would retry a known failure every five minutes. Enable it in the same sitting as the
-`docker login` in section 1.
+All four are on. The deployer timer was the last one, enabled 2026-09-19 once the token existed and
+the first app was healthy; before that it would have retried a known-failing pull every five minutes.
+A reconcile that finds nothing to do costs about 1.4 s of CPU.
 
 ### Host quirks that cost time to discover
 
@@ -158,99 +161,89 @@ Every line was run on the Surface on 2026-09-19.
 | The agent choosing its own health deadline | that manifest sets `health_timeout: 600` for the first-start scrape, unprompted — the exact failure that would otherwise roll back a working container |
 | The refusal path | aoc_utils#1 → no commits, no pull request, and [an explanation on the issue](https://github.com/OlafVanHuusen/aoc_utils/issues/1) that the repository is a Ruby gem; the deployer registry untouched |
 | No attribution | the MoodSwings commits carry no `Co-Authored-By` trailer |
+| **The first real deploy** | MoodSwings#4 merged 11:25 UTC → its Action built `ghcr.io/olafvanhuusen/moodswings` in 1 min → `deployctl sync` pulled it, assigned **8101**, created both volumes, wrote the Compose file, and it answered its health check. `sha256:4b59a26a7d91`, `HTTP 200`, 0 restarts, 30 MiB of its 512 MiB limit |
+| The first-start volume seed | the entrypoint scraped 134 cards (8 MB) and wrote `cards.json` and `app.db` into `~/.local/share/surfacedump-data/moodswings/`, well inside the `health_timeout: 600` the agent chose for itself |
+| The rollback path is still unproven, but the ownership handover is not | the container drops to `node` (uid 1000) and chowns its mounts, so on the host the volumes belong to `neo`; the deployer now tolerates that (see below) |
+| The "it is up" comment | one comment on [MoodSwings#3](https://github.com/OlafVanHuusen/MoodSwings/issues/3), with port 8101 and the exact Cloudflare click-path, posted once and not repeated on later reconciles |
+| `agentctl doctor` fully green | all ten checks `ok` after the deploy, including the deployer timer and all three apps |
+| The ghcr token | `docker pull` of a private package works as `claudedev`; agent jobs still cannot reach it |
 | The schema migrations | ran on the live queue; historical jobs survived intact |
 
 ### Not proven
 
-- **Nothing has deployed yet.** The generated Compose file, the port assignment, the volume creation
-  and the "it is up" comment have never run against Docker, because of section 1. This is the single
-  biggest gap, and everything else below is small next to it.
-- **No image has been built yet either.** The generated workflow reads correctly — it pushes to
-  `ghcr.io/olafvanhuusen/moodswings`, which matches the repository name so the package auto-links and
-  `GITHUB_TOKEN` can push it — but it has never run. The `better-sqlite3` native build is the most
-  likely snag, and it will fail visibly in the Actions log if it does.
+- **The rollback path.** A healthy deploy and a hard failure (`hello`, whose image did not exist) both
+  ran, but no app has ever gone *unhealthy after a previously working digest*, which is the branch that
+  re-ups the old image. Still unit-tested only.
+- **A second push to a deployed app.** `moodswings` has been deployed once. The "new digest → recreate
+  the stack, keep the volumes" path has not run against Docker, and it is the path that matters for
+  every later change to a published app.
+- **Nothing is publicly reachable.** No Cloudflare hostname has been added, so no managed app has ever
+  been served through the tunnel.
 - The three-round cap and the ping have unit coverage; a real third `NO-GO` has not happened.
 - The usage-limit resume path has unit coverage on both agents but has never met a real rate limit.
 - No CI gating: a pull request is reported ready without any required check having passed.
 
 ---
 
-## What is left, in priority order
+## The first deploy, 2026-09-19 — and the two bugs it exposed
 
-### 1. Only the owner can do these two
+Sequence, all of it on the Surface: `docker login` confirmed, MoodSwings#4 merged at 11:25 UTC, the
+repository's own Action built the image in one minute, `deployctl check` listed `moodswings` from
+`OlafVanHuusen/MoodSwings`, and `deployctl sync` deployed it — port 8101, both volumes created, health
+check answered, one comment on the issue. Then the deployer timer went on.
 
-**1a. A token so the Surface can pull a private image.** github.com → Settings → Developer settings
-→ **Personal access tokens → Tokens (classic)** → *Generate new token (classic)*, note `surface ghcr
-read`, tick **`read:packages` only**, generate, then as `claudedev`:
+**Neither of the two bugs below could have been found without a real deploy.** Both are fixed,
+installed on the Surface, and covered by tests.
 
-```bash
-echo '<TOKEN>' | docker login ghcr.io -u OlafVanHuusen --password-stdin
-```
+**1. The deployer could not see `gh` under systemd.** `~/.local/bin/agentctl` execs through
+`agent-env.sh`, which prepends `~/.local/bin` to `PATH`; the `deployctl` wrapper called `python3`
+directly. The systemd user manager's `PATH` has no `~/.local/bin`, so every timer-driven reconcile
+answered `skipped OlafVanHuusen/MoodSwings: could not read surfacedump.json on main ([Errno 2] No such
+file or directory: 'gh')` and left the stack alone. Manual runs worked, because a login shell has the
+right `PATH` — so the failure was invisible from the command line and total from the timer: **no app
+declared by its own repository could ever have been updated.** The wrapper now exports `PATH` itself,
+in `scripts/install-deployer.sh`.
 
-It persists in `~/.docker/config.json` across reboots, and no agent job can reach it.
+**2. Every reconcile after a successful first start crashed.** `ensure_volumes` chmodded each volume
+to `0777` unconditionally. MoodSwings' entrypoint chowns its mounts to the uid it drops to, so from the
+second reconcile on the directory belonged to another account and `chmod` was `EPERM` — an uncaught
+`PermissionError`, thrown before any other app was even looked at. The loop was dead for every app.
+`set_mode` now skips a directory whose mode is already right, leaves a directory another uid has taken
+over alone, and raises `RuntimeError` only for a mode this account could have fixed and did not; `sync`
+also catches `OSError` now, so no filesystem surprise in one app can end the reconcile.
 
-**1b. Merge the publish pull request.**
-[MoodSwings#4](https://github.com/OlafVanHuusen/MoodSwings/pull/4) is the first. The merge is the
-deploy trigger: the repository's own Action builds `ghcr.io/olafvanhuusen/moodswings` and the manifest
-lands on `main`, where the deployer reads it.
-
-Order does not matter between them: the image build uses GitHub's own `GITHUB_TOKEN`, and only the
-Surface's *pull* needs 1a.
+**`hello` was never the token.** Its pull failed with `not found`, not `denied`:
+`ghcr.io/olafvanhuusen/sd-hello` had never been pushed. SurfaceDump's `publish` workflow had run
+exactly once, on the push that created `main`, where `github.event.before` is all zeros; `git diff`
+answered `fatal: bad object 0000000`, a `|| true` swallowed it, and the run went green having built
+nothing. `gh workflow run publish.yml` built it in 38 s and the next reconcile brought it up on 8100.
+`deploy/templates/publish.yml` here now handles the branch-creating push explicitly — but **the live
+copy in SurfaceDump has diverged** from this template (it grew a Dockerfile filter and the `|| true`)
+and still has the defect. See item 4.
 
 ---
 
-## PICKUP POINT: bring the deployer up, once 1a and 1b are done
+## What is left, in priority order
 
-**Everything from here is on the Surface over SSH, and an assistant session can do all of it.** The
-owner's part is finished after 1a and 1b. Starting a fresh chat with roughly *"the ghcr token is in and
-MoodSwings#4 is merged — bring the deployer up and watch the first deploy"* is enough; this section is
-the instruction.
+### 1. Add the Cloudflare hostname — only the owner can do this
 
-```bash
-docker login ghcr.io                                                  # 1a landed if it does not prompt
-gh pr view 4 --repo OlafVanHuusen/MoodSwings --json state,mergedAt     # 1b landed?
-gh run list --repo OlafVanHuusen/MoodSwings --limit 3                  # did the image build?
+Everything else in the publish chain now runs by itself. `moodswings` is up and answering on the
+Surface, and the last step is one entry in the dashboard, exactly as the deployer's comment on
+[MoodSwings#3](https://github.com/OlafVanHuusen/MoodSwings/issues/3) says:
 
-deployctl check     # moodswings should now appear from OlafVanHuusen/MoodSwings, not as a `wait` line
-deployctl sync      # once, in the foreground. MINUTES, not seconds - see below.
-systemctl --user enable --now surfacedump-deployer.timer
-```
+> Cloudflare Zero Trust → Networks → Tunnels → your tunnel → Public Hostname → Add
+> Subdomain `moodswings`, Domain `clicque.de`, Service `HTTP` → `localhost:8101`
 
-`deployctl sync` blocks for as long as the health check takes. MoodSwings' manifest sets
-`health_timeout: 600` because its entrypoint scrapes roughly 130 cards and images into its volume on
-the very first start, so budget up to ten minutes and do not mistake a slow first run for a hang. Watch
-it from a second connection with `deployctl status` rather than interrupting it.
+Until that exists the app is reachable only on the Surface itself, at `http://127.0.0.1:8101`. That
+click is the real exposure gate, which is why an agent bringing a container up on loopback is
+acceptable.
 
-Then verify, in this order — each step rules out a different way the new code could be wrong, and
-**none of it has ever run against Docker**:
+**Done, 2026-09-19 (was the two blocking owner steps):**
 
-1. **The image was pullable at all.** A `denied` from `sync` means 1a did not take effect for this
-   package; check `docker pull ghcr.io/olafvanhuusen/moodswings:latest` by hand.
-2. **The generated Compose file** at
-   `~/.local/share/surfacedump-deploy/generated/moodswings/compose.yml`: binds `127.0.0.1` only, names
-   the project `sd-moodswings`, mounts `${SD_DATA}/data:/app/data` and
-   `${SD_DATA}/cards:/app/public/cards`, and carries `COOKIE_SECURE` / `TRUST_PROXY` from the
-   manifest's `env`.
-3. **The volumes exist and the container could write them.**
-   `ls -la ~/.local/share/surfacedump-data/moodswings/` shows `data/` and `cards/`, and after a
-   successful first start `data/` holds the scraped card data and `app.db`. The container drops to the
-   `node` user via gosu, so a permission error here is the thing to look for.
-4. **The port** is inside 8100-8199, recorded in `deployctl status`, and
-   `curl -sI http://127.0.0.1:<port>/` answers.
-5. **The owner was told.** The deployer should have commented on
-   [MoodSwings#3](https://github.com/OlafVanHuusen/MoodSwings/issues/3) exactly once, with the assigned
-   port and the Cloudflare click-path. That comment is the only thing that tells the owner what to do
-   next, so if it is missing, find out why before anything else.
-6. **`agentctl doctor` goes green.** Both of its current failures — the disabled deployer timer and
-   `hello` being unhealthy — are the same missing token, so both should clear in this sitting.
-
-If the health check fails the deployer rolls back to the last working digest or stops the stack; it
-never leaves a broken container running. `docker compose -p sd-moodswings logs` holds the reason, and
-the likeliest reasons are the first-start scrape failing against moodiest.app or the `better-sqlite3`
-native module.
-
-**The last step is the owner's again:** add the public hostname in Cloudflare Zero Trust exactly as
-that comment says. Nothing is reachable from outside until they do.
+- the classic PAT with `read:packages` only is in `~/.docker/config.json` for `claudedev`, and a
+  private pull works;
+- [MoodSwings#4](https://github.com/OlafVanHuusen/MoodSwings/pull/4) is merged, its Action built the
+  image, and the deployer picked it up.
 
 ---
 
@@ -276,6 +269,11 @@ reviewer's findings straight back into the author's live session, which was most
   `agentctl enqueue REPO N --kind review --parent <job>`. There is no `agent-review` label.
 - **`agentctl doctor` does not check the tunnel.** Whether `clicque.de` actually answers would need an
   external probe.
+- **SurfaceDump's live `publish.yml` has diverged from `deploy/templates/publish.yml`,** and its copy
+  still treats a failed `git diff` as "nothing to build" (`|| true`). It only misfires on a push that
+  creates the branch, which has already happened once and cost `hello` its image, so this is cleanup
+  rather than a live risk. The fix is in the template here; copying it over means a commit in
+  SurfaceDump, which is a different repository and so needs the owner's word first.
 - **The review diff limit is still a hard failure.** `MAX_DIFF` is 180 000 characters and a pull
   request over it blocks its review. That was hit once by the old vendoring flow, which no longer
   exists; a genuinely large `agent-ready` pull request would still hit it. Narrowing the diff to a

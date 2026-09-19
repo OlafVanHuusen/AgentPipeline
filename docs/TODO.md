@@ -7,8 +7,9 @@ System state and the full execution detail: [NEXT-STEPS.md](NEXT-STEPS.md). Hist
 results: [HANDOFF.md](HANDOFF.md).
 
 **Hard deadline: owner leaves Monday 2026-09-21 for three weeks, with remote access to the server.**
-Items 2, 3 and 6 are built and proven on real work. What is left is item 7: the owner creates one
-ghcr token and merges one pull request, and an assistant session can do the rest from SSH.
+Items 2, 3, 6 and 7 are built and proven on real work — including, since 2026-09-19, a real deploy.
+What is left for a human is one Cloudflare hostname; everything else open (items 0 and 1, CI gating)
+can wait.
 
 ---
 
@@ -145,7 +146,7 @@ mapped to container paths.
 
 ---
 
-## 6. Publish-and-deploy pipeline — `done` except the token
+## 6. Publish-and-deploy pipeline — `done`, and proven end to end 2026-09-19
 
 ### The use case that defines it
 
@@ -195,75 +196,59 @@ would need its own registry credentials and sudo. The deployer pulls for itself 
 
 ---
 
-## 7. The last manual steps — `waiting on the owner`
+## 7. The last manual steps — `done` except the Cloudflare click
 
-Three things, in this order, and then publishing works end to end. Two of them are one line each.
+All three happened on 2026-09-19.
 
-### 7a. A token so the Surface can pull a private image
+### 7a. A token so the Surface can pull a private image — done
 
-Images are private on ghcr because the repositories are. The Surface needs a classic PAT with
-**`read:packages` and nothing else**:
+A classic PAT with **`read:packages` and nothing else**, stored by `docker login ghcr.io -u
+OlafVanHuusen --password-stdin` in `~/.docker/config.json` for `claudedev`. It persists across
+reboots, nothing else on the host needs it, and no agent job can read it — agent jobs run with
+`DOCKER_HOST` pointed at a dead socket. Pulling a private package works.
 
-1. github.com → Settings → Developer settings → **Personal access tokens → Tokens (classic)** →
-   *Generate new token (classic)*.
-2. Note: `surface ghcr read`. Expiration: whatever you are comfortable with — the Surface only ever
-   reads with it.
-3. Scopes: tick **`read:packages`** only. Nothing else; it does not need `repo`.
-4. Generate, copy the value.
-5. On the Surface, as `claudedev`:
+### 7b. Merge the publish pull request — done
 
-   ```bash
-   echo '<TOKEN>' | docker login ghcr.io -u OlafVanHuusen --password-stdin
-   ```
+[MoodSwings#4](https://github.com/OlafVanHuusen/MoodSwings/pull/4) merged at 11:25 UTC. Its own Action
+built `ghcr.io/olafvanhuusen/moodswings` in one minute — the `better-sqlite3` native build, the snag I
+expected, was not one — and the manifest landed on `main`.
 
-   That writes `~/.docker/config.json` and persists across reboots. Nothing else on the host needs
-   the token, and no agent job can read it — `docker login` stores it for `claudedev`, and agent jobs
-   run with `DOCKER_HOST` pointed at a dead socket.
+### 7c. Turn the deployer on — done, and it found two real bugs
 
-*Only if you would rather not have a token at all:* making each package public removes the need,
-because a public image needs no credentials to pull. That also makes the image contents public, which
-is wrong for a private repository, so the token is the better answer.
+`deployctl sync` deployed `moodswings` on port 8101: both volumes created, the first-start scrape of
+134 cards finished inside its own `health_timeout: 600`, `HTTP 200`, and one comment on MoodSwings#3
+with the port and the click-path. The five-minute timer is enabled, `agentctl doctor` is fully green,
+and all three apps are healthy.
 
-### 7b. Merge the publish pull request
+Two bugs that only a real deploy could expose — the deployer not finding `gh` under systemd, and a
+`chmod` that crashed every reconcile after a container took ownership of its volume — are fixed and
+installed. Both are written up in [NEXT-STEPS.md](NEXT-STEPS.md#the-first-deploy-2026-09-19--and-the-two-bugs-it-exposed).
+`apps/hello` turned out to be unrelated to the token: its image had never been pushed, because
+SurfaceDump's `publish` workflow ran only on the push that created `main`, where `git diff` against an
+all-zero previous commit fails and a `|| true` hid it. One `gh workflow run` built it.
 
-[MoodSwings#4](https://github.com/OlafVanHuusen/MoodSwings/pull/4) is the first one. Merging it is
-the deploy trigger: the repository's own Action builds `ghcr.io/olafvanhuusen/moodswings` and the
-`surfacedump.json` manifest lands on `main`, which is where the deployer reads it.
+### 7d. Add the public hostname — **still yours**
 
-### 7c. Turn the deployer on — **not yours to do**
+Cloudflare Zero Trust → Networks → Tunnels → your tunnel → Public Hostname → Add: subdomain
+`moodswings`, domain `clicque.de`, service `HTTP` → `localhost:8101`. Nothing is reachable from
+outside until then, which is the point: that click is the exposure gate.
 
-This part is entirely on the Surface over SSH, so an assistant session can do it once 7a and 7b are
-done. The full instruction, with what to verify and what the likely failures are, is the **pickup
-point** in [NEXT-STEPS.md](NEXT-STEPS.md); a fresh chat saying *"the token is in and MoodSwings#4 is
-merged, bring the deployer up"* picks it up from there.
-
-In short: `deployctl check`, then `deployctl sync` once in the foreground — minutes, not seconds,
-because MoodSwings' first start scrapes roughly 130 cards into its volume and its manifest sets
-`health_timeout: 600` for exactly that — then
-`systemctl --user enable --now surfacedump-deployer.timer`.
-
-When it comes up, the deployer comments on MoodSwings#3 with the port it assigned and the exact
-Cloudflare click-path. **Adding that public hostname is the last step and it is yours**; until then the
-app is reachable only on the Surface itself.
-
-Until 7a and 7c are done, nothing deploys, `apps/hello` stays unhealthy, and `agentctl doctor`
-reports a problem every day — correctly.
-
----
 
 ## Where it stands, 2026-09-19
 
-The controller lives in `OlafVanHuusen/remoteClaudeCode` on `main`, committed as `00a85fc`, with 118
-tests.
+The controller lives in `OlafVanHuusen/remoteClaudeCode` on `main`, with 120 tests. The Surface was
+last synced from it on 2026-09-19 at 13:40 CEST.
 
 Done and proven on real subscriptions: label intake across all repositories, automatic registration
 on the detected default branch, the author→reviewer→repair loop with its cap and its ping, the publish
 flow (a pull request in the repository being published), the refusal path for a repository that cannot
 be one container, `agentctl doctor` and the daily report.
 
-Not proven: **nothing has actually deployed yet**, because of item 7. The generated Compose file, the
-port assignment, the volume creation and the "it is up" comment are unit-tested and have never run
-against Docker. That is the first thing to watch once the token exists.
+Proven since: **a real deploy**. The generated Compose file, the port assignment, the volume creation
+and the "it is up" comment all ran against Docker, and the two bugs that surfaced are fixed.
+
+Not proven: the rollback branch (no app has gone unhealthy after a working digest), a *second* push to
+an already-deployed app, and anything being reachable through the tunnel.
 
 Still open: item 0 (rotate the tunnel token), item 1 (controller-level memory), and CI gating — a
 pull request is still reported ready without any required check having passed.
