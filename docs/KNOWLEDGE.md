@@ -16,7 +16,7 @@ steps are writing the issue, merging, and adding a Cloudflare hostname once per 
 | SSH from Windows | `ssh -o BatchMode=yes -o IdentityAgent=none -o IdentitiesOnly=yes -i C:/Users/lclic/.ssh/id_ed25519_surface_dev claudedev@192.168.2.148` |
 | Claude login | claude.ai **Pro**, `<claude-account-email>` — deliberately a *different* account from the owner's own Claude Code login, so server jobs never eat their personal quota |
 | Codex login | ChatGPT, model `gpt-6-astra` (= `/model astra`), reasoning effort `medium` |
-| GitHub | `gh` as `OlafVanHuusen`; scopes `gist, read:org, repo, workflow`. A separate classic PAT with **only** `read:packages` sits in `~/.docker/config.json` for pulling private images |
+| GitHub | `gh` as `OlafVanHuusen`; scopes `gist, read:org, repo, workflow` — `repo` already covers reading comments and writing reactions, so the command channel needed no new scope. A separate classic PAT with **only** `read:packages` sits in `~/.docker/config.json` for pulling private images |
 | Domain | `clicque.de`; managed apps at `<slug>.clicque.de` |
 | Resources | 7.6 GB RAM with swap in use, ~38 GB free. **One agent job at a time**, by design |
 
@@ -30,7 +30,7 @@ steps are writing the issue, merging, and adding a Cloudflare hostname once per 
 ~/.local/share/surfacedump-deploy/   registry.json, state.json, generated Compose files
 ~/.local/share/surfacedump-data/     per-app volumes, <slug>/<name>/
 ~/.config/surfacedump/<slug>.env     per-app secret values, mode 600, never in git
-~/.config/systemd/user/          agent-{worker,poll,doctor} and surfacedump-deployer units
+~/.config/systemd/user/          agent-{worker,poll,doctor,commands} and surfacedump-deployer units
 ```
 
 Windows repo is the source of truth; `OlafVanHuusen/remoteClaudeCode` on `main` is where it lives.
@@ -49,18 +49,28 @@ pull request ──► review job for the OTHER provider
                    NO-GO   → findings posted, SAME worktree, author's session RESUMED,
                              same branch, old review marked stale, re-reviewed
                              3rd NO-GO → blocked + @mention
+                   each review is told its round; on the last one it withholds
+                   the go only for a finding it would defend face to face
+  │ any stop (@mention, or a publish that refused) carries the way back with it
+  │ agent-commands.timer, 2 min — the owner comments /retry <decision> on that issue
+  ▼ the follow-up is stored on the job and goes in LAST, outranking the ticket
   ▼ owner merges (from their phone)
 the app repository's own Action builds ghcr.io/<owner>/<repo>
   ▼ surfacedump-deployer.timer, 5 min — deployctl sync
-reads surfacedump.json from each registered repo's default branch; assigns a port in
+reads deploy.json (or the older surfacedump.json) from each registered repo's default
+branch; assigns a port in
 8100-8199; creates volumes; WRITES THE COMPOSE FILE ITSELF; waits for the health path;
-rolls back to the last working digest on failure; comments the port + Cloudflare step once
+rolls back to the last working digest on failure and HOLDS the image that failed;
+comments the port + Cloudflare step once, and comments again — @mentioning the owner —
+if the deploy fails, is rolled back, or comes back up
   ▼ owner adds one public hostname in Cloudflare Zero Trust. Nothing is reachable until then.
 ```
 
 The two labels: `agent-ready` runs the ticket in the repository holding the issue. `agent-publish`
 makes the repository *being published* deployable — a PR there adding a Dockerfile, an image
-workflow, `surfacedump.json` and `CLOUDFLARE.md`. Nothing is ever vendored into another repo.
+workflow and `deploy.json`. Nothing is ever vendored into another repo, and nothing
+written into one names the host, the domain or the tunnel: the Cloudflare step reaches the
+owner as a comment on their own issue instead.
 
 ## Invariants — do not break these
 
@@ -76,6 +86,12 @@ workflow, `surfacedump.json` and `CLOUDFLARE.md`. Nothing is ever vendored into 
   agent was most likely to get wrong stopped being its job. The manifest declares intent only.
 - **Secrets are names in git, values on the host.** An app with an unset secret is not started and
   claims no port, so nothing flaps.
+- **The comment channel runs controller verbs, never agent ones.** A slash command from the owner
+  does what a timer already does — requeue, drop, report, pause. It cannot merge, deploy, set a
+  secret or reach Docker, so opening it changed nobody's powers, only where the owner has to stand
+  to use them. Only the owner's comments are read, only when they start with a known verb, and each
+  one runs exactly once: the comment id is recorded before the verb runs, and editing a comment
+  afterwards never re-runs it.
 - **No agent signs its work.** Every prompt forbids `Co-Authored-By`, "Generated with", or any model
   name in a commit, PR or comment. Both CLIs add one by default, so it has to be said explicitly.
 - **Never claim something works that has not been run.** "Unit tested" and "proven on the real
@@ -114,11 +130,20 @@ publish flow; `agentctl doctor`; **a first deploy**; **two updates over a runnin
 directions, with volumes surviving byte-for-byte**; and **a public app**, `moodswings.clicque.de`,
 served through the tunnel. Merge to live is about two minutes; issue to live about ten.
 
+Then, on `wgenial#3`: three `NO-GO` rounds hitting the cap with the `@mention`; the comment
+channel against real GitHub (`/status`, `/help`, `/retry --fresh`); `--fresh` closing a live
+pull request and deleting its branch; and a `GO` on the third round of the retry, once the
+reviewer was told which round it was judging.
+
 ## Not proven
 
 - **The rollback branch.** No app has ever gone unhealthy *after* a working digest, which is the path
   that re-ups the old image. Unit-tested only. Force it deliberately on `hello`, not on a real app.
-- A real third `NO-GO` (the cap and the `@mention`). Both tickets so far needed exactly one round.
+  Writing the deploy alerts exposed a defect on that path: after a rollback the stored digest was the
+  *old* one, so the next reconcile pulled the same broken image, failed, and rolled back again — an
+  app flapping down and up every five minutes. The failed digest is now recorded as `refused` and
+  skipped until a new image is pushed. Still unit-tested only.
+- **A deploy alert.** No deploy has ever failed, so no alert has ever been posted.
 - A real usage limit. The resume-after-cooldown path has unit coverage on both agents only.
 - **No CI gating**: a PR is reported ready without any required check having passed.
 

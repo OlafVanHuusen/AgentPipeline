@@ -11,6 +11,9 @@ issue labelled agent-publish     PR making that repository deployable (Dockerfil
                                  GitHub Action builds the image → the Surface deploys it in ~2 min
                                  ↓ owner adds one Cloudflare hostname, once per app
                                  https://<slug>.clicque.de
+
+a ticket that stops                → comment /retry <your decision> on the issue
+                                 ↓ within 2 min, the decision goes back in ahead of the ticket
 ```
 
 Proven end to end on 2026-09-19: issue to public URL in about ten minutes, including one automatic
@@ -25,10 +28,10 @@ Proven end to end on 2026-09-19: issue to public URL in about ten minutes, inclu
 | [docs/TICKET-TEMPLATE.md](docs/TICKET-TEMPLATE.md) | how to write an issue an agent can act on |
 | [docs/TODO.md](docs/TODO.md) | what is next |
 | [deploy/templates/](deploy/templates/) | `PUBLISH.md` and the image workflow that go to app repositories |
-| `agentctl.py` | the controller: registry, intake, SQLite queue, worker, review and repair loop |
+| `agentctl.py` | the controller: registry, intake, SQLite queue, worker, review and repair loop, and the comment command channel |
 | `deployctl.py` | the deployer: manifests, ports, volumes, Compose, health checks, rollback |
 | `scripts/`, `services/` | user-level installers and the systemd units |
-| `tests/` | 120 tests; the agentctl ones need Linux (`fcntl`) |
+| `tests/` | 145 tests; the agentctl ones need Linux (`fcntl`) |
 
 The controller runs as `claudedev` on an Ubuntu Surface with no sudo. This repository is the source
 of truth; the server is installed from it.
@@ -40,6 +43,10 @@ agentctl doctor      # is everything healthy
 agentctl jobs        # what has run
 deployctl status     # what is deployed
 ```
+
+Nothing above needs a shell once it is running: labelling an issue starts work, merging deploys it,
+and a comment starting with `/retry`, `/status`, `/cancel` or `/pause` drives the queue from a
+phone. `/help` on any tracked issue lists them.
 
 `setup.sh` and `claude-remote.service` in the repository root are the **legacy** single-session
 remote-control setup. They are superseded by `agentctl`/`deployctl` and are kept only for reference —

@@ -23,6 +23,70 @@ deployable). Within ten minutes the poll queues it, the worker runs it, the othe
 it, and the result is a PR waiting for your merge. For an app, merging triggers the image build and
 the deployer picks it up within five minutes.
 
+## Answering a stopped ticket from your phone
+
+When a ticket stops — a refused publish, three NO-GO rounds, a crash — the comment you get names
+what happened and what it needs from you. Reply to it **on the issue**, with a comment that starts
+with the verb:
+
+| Comment | What it does |
+| --- | --- |
+| `/retry` | rebuild the worktree from the base branch and run the ticket again |
+| `/retry <decision>` | the same, with your sentence carried into the prompt as the decision that wins |
+| `/retry --fresh` | also close the open PR and delete its branch first |
+| `/retry --agent codex` | hand it to the other provider |
+| `/cancel` | drop a queued ticket |
+| `/status` | where this ticket stands |
+| `/review` | review the PR again at its current head |
+| `/pause`, `/pause 90m`, `/resume` | the same switch as `agentctl pause` |
+| `/help` | the list, posted back as a comment |
+
+`/again` is the same verb as `/retry`. Within two minutes you get a 👀 reaction, then a reply
+saying what happened. **Editing the issue body is no longer part of this** — the follow-up text
+goes in last, after the ticket, and outranks it where they disagree.
+
+## What a reaction on the issue means
+
+A ticket wears exactly one reaction at a time, replaced as it moves and taken off when nothing
+is pending. It is the progress signal that costs no notification, so silence on a labelled
+issue now means something went wrong rather than that nobody looked.
+
+| On the issue | | On its pull request | |
+| --- | --- | --- | --- |
+| 👀 | queued, waiting for the worker | 👀 | a review is queued for it |
+| 🚀 | an agent is working on it now | 👍 | the reviewer said GO |
+| 🎉 | finished; the merge decision is yours | 👎 | NO-GO, a repair round is coming |
+| 😕 | stopped and needs you, or a deploy broke | | |
+| *nothing* | cancelled, dropped, or the label came off | | |
+
+The deployer speaks the same language on the issue that asked for an app: 🎉 when it is
+healthy, 😕 when a deploy fails or is rolled back. Only the reactions this account leaves
+are ever removed, so anything you or anyone else adds stays put.
+
+## What a public repository is told
+
+Every comment the runner writes can land on a public repository, so it looks the repository up
+before it writes, and a repository it cannot read counts as public. On a public one:
+
+- `/status` gives the state, the agent and the pull request link, without the run detail.
+- `/help` leaves out `/pause` and `/resume`, which are about the queue rather than the ticket.
+- the daily health report is **not posted at all** if its thread ever becomes public.
+
+Regardless of the repository: no comment carries a filesystem path, job ids are the first
+eight characters (`agentctl retry` and `publish` take that short form), and nothing the agent
+commits into another repository names the host, the domain or the tunnel.
+
+Rules worth knowing:
+
+- Only comments **written by the owner** and **starting with** a known verb do anything. Everything
+  else on those issues is ordinary conversation, and an unknown verb is silence rather than an error.
+- A comment runs **once**. Editing it afterwards does not re-run it — you would have no way to tell
+  whether it had.
+- If the worker is mid-job, `/retry` answers "as soon as the worker is free" and then runs by itself.
+  Your text is already saved at that point.
+- Secrets are deliberately not here. `deployctl secrets` stays on the host: a value typed into a
+  comment is already out in the notification email before anything could delete it.
+
 ## The timers
 
 ```bash
@@ -30,14 +94,16 @@ systemctl --user list-timers --all
 systemctl --user {enable --now|disable --now} agent-poll.timer           # intake, 10 min
 systemctl --user {enable --now|disable --now} agent-worker.timer         # one job at a time
 systemctl --user {enable --now|disable --now} agent-doctor.timer         # daily 07:30 report
+systemctl --user {enable --now|disable --now} agent-commands.timer       # owner comments, 2 min
 systemctl --user {enable --now|disable --now} surfacedump-deployer.timer # reconcile, 5 min
 ```
 
-All four are on. To make something happen *now* instead of waiting for a tick:
+All five are on. To make something happen *now* instead of waiting for a tick:
 
 ```bash
 systemctl --user start agent-poll.service              # pick up a label immediately
 systemctl --user start --no-block agent-worker.service # run the next queued job immediately
+systemctl --user start agent-commands.service          # read the comments immediately
 systemctl --user start surfacedump-deployer.service    # reconcile immediately
 ```
 
@@ -46,7 +112,8 @@ Do not judge a job by the unit: a running `oneshot` reports exit 3. Read `agentc
 ## Logs
 
 ```bash
-journalctl --user -u agent-worker -u agent-poll -u surfacedump-deployer --since "-30min" --no-pager
+journalctl --user -u agent-worker -u agent-poll -u agent-commands -u surfacedump-deployer \
+  --since "-30min" --no-pager
 ```
 
 Per job, under `~/.local/share/remote-agents/runs/<jobid>/`: `result.md` (the report), `agent.log`
@@ -93,6 +160,8 @@ agentctl enqueue OWNER/REPO 12                          # an issue
 agentctl enqueue OWNER/REPO 34 --kind review            # an existing PR at its current head
 agentctl enqueue OWNER/REPO 34 --kind review --parent <jobid>
 agentctl retry <jobid> [--agent claude]                 # fresh worktree, reset attempts, maybe swap agent
+agentctl retry <jobid> --fresh                          # ...and close the PR it opened, deleting that branch
+agentctl commands [--dry-run]                           # read owner comments once, in the foreground
 agentctl publish <jobid>                                # retry a failed review-comment publish
 agentctl poll                                           # intake once, in the foreground
 ```
@@ -100,15 +169,17 @@ agentctl poll                                           # intake once, in the fo
 There is no `agent-review` label yet; queueing a review for a PR the system did not open is the
 `enqueue --kind review` line above.
 
-`retry` deletes the local worktree, run directory and local branch. Anything already pushed stays on
-GitHub. It refuses a job that is running.
+`retry` deletes the local worktree, run directory and local branch, and clears the repair phase,
+the NO-GO count and the `agent-blocked` label with them, and marks the issue 👀 again. Anything already pushed stays on GitHub — which is why a retry of a job
+that already opened a PR needs `--fresh`, or the rebuilt branch cannot fast-forward the remote one
+and the next `git push` fails. It refuses a job that is running.
 
 ## Deployed apps
 
 ```bash
 deployctl check                       # validate every manifest without touching Docker
 deployctl sync                        # reconcile now (what the timer runs)
-deployctl register OWNER/REPO         # start reading that repository's own surfacedump.json
+deployctl register OWNER/REPO         # start reading that repository's own deploy.json
 deployctl forget OWNER/REPO           # stop reading it, and take its stack down
 deployctl secrets <slug>              # which names are set and which are missing — never a value
 deployctl secrets <slug> NAME=value   # set one
@@ -116,6 +187,12 @@ deployctl secrets <slug> NAME=value   # set one
 
 An app with a missing secret is not started and claims no port, so it is safe to leave until
 convenient — `doctor` keeps reporting it, which is the intent.
+
+A deploy that fails is now as loud as one that succeeds: the deployer comments on the same issue,
+`@`-mentioning you, when a first deploy fails, when a new image is rolled back, and once more when
+the app is healthy again. It comments on a *change*, not every five minutes — so a thread that has
+gone quiet means the situation has not changed. `deployctl status` and the 07:30 report still carry
+the same facts.
 
 After a deploy, the last manual step is one entry in Cloudflare Zero Trust → Networks → Tunnels →
 your tunnel → Public Hostname → Add: subdomain `<slug>`, domain `clicque.de`, service `HTTP` →
@@ -136,7 +213,7 @@ Then, on the server, both of these for every change — both are idempotent:
 
 ```bash
 cd ~/.local/src/remote-agents
-python3 -m unittest discover -s tests   # 120 tests
+python3 -m unittest discover -s tests   # 145 tests
 bash scripts/install-user.sh            # agentctl + worker, poll and doctor units
 bash scripts/install-deployer.sh        # deployctl + deployer units
 ```
@@ -163,7 +240,9 @@ re-create on a first start must be byte-identical.
 | Symptom | Look at |
 | --- | --- |
 | A job sits in `queued` | is the worker timer on, is `agentctl status` paused, is another job running |
+| A `/command` got no reaction | `journalctl --user -u agent-commands`; the cursor for a repository is `comments:since:<repo>` in the settings table |
+| A `/retry` said it was waiting | it is; `agentctl status` counts the deferred ones, and the next free worker tick runs them |
 | A job is `blocked` | `runs/<jobid>/result.md`, then `agentctl retry` |
 | The poll queued nothing | `journalctl` for `search failed` — a transient `gh` error leaves jobs alone by design and recovers next tick |
 | An app says `already current` when it should not | the image digest genuinely did not change; a change outside the Dockerfile's `COPY` paths rebuilds identically |
-| The deployer skipped an app | it could not read `surfacedump.json` on the default branch — check `gh` is reachable from the unit's PATH |
+| The deployer skipped an app | it could not read `deploy.json` (nor the older `surfacedump.json`) on the default branch — check `gh` is reachable from the unit's PATH |
