@@ -7,6 +7,20 @@ unit-tested only, and the open bugs.
 
 ## Next
 
+**The Surface is two commits behind, and the sync is owed.** Measured on 2026-09-20: the host runs
+`agentctl.py` at `360842a` and `deployctl.py` at `c1308b8`. Both are missing `f91e983` (the deploy
+watchdog) and `79deb2d` (previews). Ten files differ in all — both controllers, both test files,
+`README.md`, the three docs, and both `deploy/templates/` files. Nothing here is urgent: the host
+keeps reconciling the old way, and this is what an open pull request getting no preview URL means.
+Everything in this repository is committed and pushed, so the sync is the only gap.
+
+One correction to step 1 below before anyone follows it: **`git pull` on the host will not work.**
+`~/.local/src/remote-agents` has no `.git` — it is a tarball extraction, with the running copies in
+`~/.local/lib/remote-agents`. Use the `tar | ssh` route and the CRLF strip from "Syncing this
+repository onto the Surface" in [OPERATIONS.md](OPERATIONS.md), then the two installer scripts. The
+same fact is why the pipeline cannot be fixed by editing on the Surface: nothing there can be
+committed, and the next sync overwrites it.
+
 **Turn previews on, on the real host.** Written, unit-tested, committed and pushed as of
 2026-09-20; **nothing of it is running yet**. The server has not been updated and Cloudflare has
 not been touched. Three things, in this order, none of which can be done from a laptop checkout.
