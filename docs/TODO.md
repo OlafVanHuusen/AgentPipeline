@@ -1,21 +1,54 @@
 # TODO
 
-Everything planned through 2026-09-20 is built. See [KNOWLEDGE.md](KNOWLEDGE.md) for what is proven
-on the real subscriptions, what is unit-tested only, and the open bugs.
+Everything planned through 2026-09-20 is written. Written is not running: the last two items
+below are both built and unit-tested, and neither has been installed on the Surface or proven
+there. See [KNOWLEDGE.md](KNOWLEDGE.md) for what is proven on the real subscriptions, what is
+unit-tested only, and the open bugs.
 
 ## Next
 
-**Turn previews on, on the real host.** The code is written and unit-tested; two things have to
-be done by hand before a single preview can come up, and neither can be done from here.
+**Turn previews on, on the real host.** Written, unit-tested, committed and pushed as of
+2026-09-20; **nothing of it is running yet**. The server has not been updated and Cloudflare has
+not been touched. Three things, in this order, none of which can be done from a laptop checkout.
 
-1. **The wildcard hostname.** Cloudflare Zero Trust → Networks → Tunnels → the tunnel → Public
-   Hostname → Add: subdomain `*`, domain `clicque.de`, service `HTTP` → `localhost:8199`. Then drag
-   it to the **bottom** of the list — public hostnames match in order, and above a named app it
-   would swallow that app. Nothing else in Cloudflare changes, now or per preview.
-2. **The `pull_request` build, per repository.** A preview pulls the image tagged with the pull
-   request's head commit, so that tag has to exist before the merge. `deploy/templates/publish.yml`
-   is already updated for the monorepo — it needs copying into SurfaceDump — and the publish prompt
-   now asks for it in new repositories. An app whose workflow still builds only on `main` shows
+1. **Install it on the Surface.** Nothing about previews exists on the host until this runs, and
+   the deployer keeps reconciling the old way in the meantime — so there is no hurry and no risk
+   in leaving it a while.
+
+   ```bash
+   cd ~/.local/src/remote-agents
+   git pull                                # CRLF quirk: see "Changing the code" in OPERATIONS.md
+   python3 -m unittest discover -s tests   # 219 tests; these are the agentctl ones too
+   bash scripts/install-deployer.sh        # deployctl + the deployer units
+   bash scripts/install-user.sh            # agentctl: the 07:30 report counts previews separately
+   ```
+
+   Check `deployctl check` runs clean before letting the timer do it. With no `pull_request`
+   images built anywhere yet (step 3), the honest expectation is that it lists the deployed apps
+   and nothing else.
+
+2. **The wildcard hostname, once and never again.** Cloudflare Zero Trust → Networks → Tunnels →
+   the tunnel → Public Hostname → Add: subdomain `*`, domain `clicque.de`, service `HTTP` →
+   `localhost:8199`. Then drag it to the **bottom** of the list — public hostnames match in order,
+   and above a named app it would swallow that app. When an app is added later, its entry goes
+   *above* the wildcard.
+
+   Safe to add before step 3: with no previews up, `sd-preview-router` is not running, so the
+   wildcard resolves to nothing listening, which is what those names did before it existed. Once
+   it is running, a name that is not a live preview answers `404 No preview is serving this
+   hostname` — and seeing that on an app's own URL is the signal that the wildcard has drifted
+   above it in the list.
+
+   One level deep on purpose: Universal SSL covers `*.clicque.de` and nothing below it, so
+   `pr-7-app.preview.clicque.de` would need Advanced Certificate Manager. If that ever gets paid
+   for, it is a `PREVIEW_DOMAIN` constant used in `as_preview` and `retire_preview` — *not*
+   `SURFACEDUMP_DOMAIN`, which would move every deployed app's hostname with it.
+
+3. **The `pull_request` build, per repository.** A preview pulls the image tagged with the pull
+   request's head commit, so that tag has to exist before the merge.
+   `deploy/templates/publish.yml` is already updated for the monorepo — it needs copying into
+   SurfaceDump's `.github/workflows/publish.yml` by pull request — and the publish prompt now asks
+   for it in new repositories. An app whose workflow still builds only on `main` shows
    `no image for <sha>` and nothing else happens, which is the safe way for this to be incomplete.
 
 Then the drill, on `hello` with the worker timer off: open a pull request that changes something
