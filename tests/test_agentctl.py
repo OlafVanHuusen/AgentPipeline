@@ -83,9 +83,10 @@ class AgentTests(unittest.TestCase):
                 'viewerPermission': permission, 'visibility': visibility}
 
     @staticmethod
-    def hit(repo, number, title='Task'):
+    def hit(repo, number, title='Task', labels=('agent-ready',)):
         return {'repository': {'nameWithOwner': repo}, 'number': number, 'title': title,
-                'url': f'https://github.com/{repo}/issues/{number}', 'isPullRequest': False}
+                'url': f'https://github.com/{repo}/issues/{number}', 'isPullRequest': False,
+                'labels': [{'name': name} for name in labels]}
 
     def gh(self, issues=None, repos=None, search=None, prs=None):
         """Stand-in for `gh ... --json`, dispatching on the argv it is handed."""
@@ -1824,6 +1825,110 @@ class AgentTests(unittest.TestCase):
             self.assertEqual(app.find_job(db, app.short(job_id))['id'], job_id)
             self.assertEqual(app.find_job(db, job_id)['id'], job_id)
             self.assertIsNone(app.find_job(db, 'nothinglikeit'))
+
+    # --- the priority label -------------------------------------------------
+
+    def priority_world(self):
+        """Two ordinary tickets; the second one is the urgent one."""
+        world = self.poll_world()
+        self.remote('owner/urgent')
+        world['search']['agent-ready'] = [
+            self.hit('owner/app-repo', 7),
+            self.hit('owner/urgent', 9, labels=('agent-ready', app.PRIORITY_LABEL))]
+        world['repos']['owner/urgent'] = self.repo_stub('owner/urgent')
+        world['issues'][('owner/urgent', 9)] = self.issue_stub('owner/urgent', 9)
+        return world
+
+    def test_the_priority_label_marks_the_job_it_was_found_on(self):
+        self.run_poll(self.priority_world())
+        ranks = {job['number']: job['priority'] for job in self.jobs()}
+        self.assertEqual(ranks[9], 1)
+        self.assertEqual(ranks[7], 0)
+        self.assertEqual(ranks[4], 0)
+
+    def test_the_marked_ticket_runs_before_the_ones_queued_earlier(self):
+        self.repository('owner/one')
+        self.repository('owner/two')
+        self.issue('owner/one', 1)
+        self.issue('owner/two', 2)
+        with app.database() as db:
+            db.execute("UPDATE jobs SET priority=1 WHERE number=2")
+            db.commit()
+        self.run_worker()
+        started = {job['number']: job['status'] for job in self.jobs()}
+        # The later ticket ran; the earlier one is still waiting its turn.
+        self.assertEqual(started[2], 'report-ready')
+        self.assertEqual(started[1], 'queued')
+
+    def test_labelling_a_ticket_that_is_already_queued_moves_it_up(self):
+        world = self.poll_world()
+        self.run_poll(world)
+        self.assertEqual({job['priority'] for job in self.jobs()}, {0})
+        world['search']['agent-ready'] = [
+            self.hit('owner/app-repo', 7, labels=('agent-ready', app.PRIORITY_LABEL))]
+        output = self.run_poll(world)
+        ranks = {job['number']: job['priority'] for job in self.jobs()}
+        self.assertEqual(ranks[7], 1)
+        self.assertIn('to the front of the queue', output)
+        # Taking the label off again puts it back in the ordinary order.
+        world['search']['agent-ready'] = [self.hit('owner/app-repo', 7)]
+        self.run_poll(world)
+        self.assertEqual({job['number']: job['priority'] for job in self.jobs()}[7], 0)
+        # Nothing was queued twice by any of that.
+        self.assertEqual(len(self.jobs()), 2)
+
+    def test_a_running_job_is_never_reordered_underneath_itself(self):
+        world = self.poll_world()
+        self.run_poll(world)
+        with app.database() as db:
+            db.execute("UPDATE jobs SET status='running' WHERE number=7")
+            db.commit()
+        world['search']['agent-ready'] = [
+            self.hit('owner/app-repo', 7, labels=('agent-ready', app.PRIORITY_LABEL))]
+        self.run_poll(world)
+        job = next(job for job in self.jobs() if job['number'] == 7)
+        self.assertEqual((job['status'], job['priority']), ('running', 0))
+
+    def test_the_label_is_created_in_a_repository_the_first_time_it_is_needed(self):
+        with patch.object(app, 'gh_quiet', return_value='') as quiet:
+            self.run_poll(self.poll_world())
+        created = [call for call in quiet.call_args_list
+                   if call.args[0][:2] == ['label', 'create']]
+        self.assertTrue(created)
+        self.assertEqual({call.args[0][2] for call in created}, {app.PRIORITY_LABEL})
+
+    def test_a_review_is_as_urgent_as_the_ticket_it_judges(self):
+        dest = self.repository('owner/one', author='claude', reviewer='codex')
+        self.issue('owner/one', 5)
+        with app.database() as db:
+            db.execute('UPDATE jobs SET priority=1')
+            db.commit()
+        head = self.git('rev-parse', 'HEAD', cwd=dest)
+        self.run_chain(self.fake_agent, lambda argv: self.pr_stub(head, head))
+        review = next(job for job in self.jobs() if job['kind'] == 'review')
+        self.assertEqual(review['priority'], 1)
+
+    def test_a_dry_run_poll_only_says_what_it_would_reorder(self):
+        world = self.poll_world()
+        self.run_poll(world)
+        world['search']['agent-ready'] = [
+            self.hit('owner/app-repo', 7, labels=('agent-ready', app.PRIORITY_LABEL))]
+        output = self.run_poll(world, dry_run=True)
+        self.assertIn('would move', output)
+        self.assertEqual({job['priority'] for job in self.jobs()}, {0})
+
+    def test_the_status_comment_says_a_ticket_is_ahead_of_the_queue(self):
+        self.repository('owner/one')
+        self.issue('owner/one', 5)
+        with app.database() as db:
+            db.execute('UPDATE jobs SET priority=1')
+            db.commit()
+            job = db.execute('SELECT * FROM jobs').fetchone()
+            self.assertIn(app.PRIORITY_LABEL, app.job_summary(job))
+            db.execute("UPDATE jobs SET priority=0")
+            db.commit()
+            job = db.execute('SELECT * FROM jobs').fetchone()
+            self.assertNotIn(app.PRIORITY_LABEL, app.job_summary(job))
 
 
 if __name__ == '__main__':

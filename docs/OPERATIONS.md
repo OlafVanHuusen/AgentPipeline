@@ -23,6 +23,23 @@ deployable). Within ten minutes the poll queues it, the worker runs it, the othe
 it, and the result is a PR waiting for your merge. For an app, merging triggers the image build and
 the deployer picks it up within five minutes.
 
+Add `agent-priority` alongside either one and that ticket goes to the front of the queue. The worker
+runs **one job at a time**, so with three tickets waiting this is the difference between next and in
+half an hour. It is a modifier, never an intake label by itself: on an issue with neither
+`agent-ready` nor `agent-publish` it does nothing at all.
+
+- It works **after the fact**. Label a ticket that is already queued and the next poll, within ten
+  minutes, moves it up; take the label off and it drops back into the ordinary order.
+- A job that is already **running** is not touched — its place in the queue is no longer a question.
+- The review of a marked ticket is marked too, so an urgent ticket does not stall waiting for a
+  reviewer stuck behind ordinary work.
+- `/status` on the issue says so, which is how you confirm the label took.
+- The first time the poll queues anything in a repository it creates the label there, so it is
+  offered in the GitHub picker on your phone.
+
+Marked or not, nothing about the job changes: the same agent, the same review, the same merge
+decision. Priority buys a place in the line and nothing else.
+
 ## Answering a stopped ticket from your phone
 
 When a ticket stops — a refused publish, three NO-GO rounds, a crash — the comment you get names
@@ -86,6 +103,38 @@ Rules worth knowing:
   Your text is already saved at that point.
 - Secrets are deliberately not here. `deployctl secrets` stays on the host: a value typed into a
   comment is already out in the notification email before anything could delete it.
+
+## Syncing this repository onto the Surface
+
+The Windows repository is the source of truth; the server is installed from it. Run these from the
+repository root, in Git Bash. Each is one line — the ssh options are fixed by the key, not optional.
+
+```bash
+SURFACE="ssh -o BatchMode=yes -o IdentityAgent=none -o IdentitiesOnly=yes -i C:/Users/lclic/.ssh/id_ed25519_surface_dev claudedev@192.168.2.148"
+
+tar czf - --exclude=.git --exclude=__pycache__ --exclude='*.pyc' . | $SURFACE 'mkdir -p ~/.local/src/remote-agents && tar xzf - -C ~/.local/src/remote-agents'
+
+# Every text file arrives with CRLF (see KNOWLEDGE.md). Strip it before installing.
+$SURFACE 'cd ~/.local/src/remote-agents && find . -type f -regex ".*\.\(py\|sh\|md\|json\|yml\|service\|timer\)" -exec sed -i "s/\r$//" {} +'
+
+$SURFACE 'cd ~/.local/src/remote-agents && python3 -m unittest discover -s tests'
+$SURFACE 'export XDG_RUNTIME_DIR=/run/user/$(id -u); export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"; bash ~/.local/src/remote-agents/scripts/install-user.sh'
+```
+
+Installing only replaces `agentctl.py`, `deployctl.py`, the wrappers and the unit files; the queue,
+the registry and the run directories are untouched. A schema change migrates on the next command
+that opens the database, so take a copy of `~/.local/share/remote-agents/queue.sqlite3` first if the
+release adds a column. Finish with `agentctl doctor`.
+
+**To exercise something without spending a subscription**, turn the worker timer off rather than
+using `agentctl pause` — a pause holds *intake* too, so the poll queues nothing and there is
+nothing to observe:
+
+```bash
+systemctl --user disable --now agent-worker.timer    # intake runs, nothing executes
+# ... try it out, then drop whatever is queued before ...
+systemctl --user enable --now agent-worker.timer
+```
 
 ## The timers
 
@@ -157,6 +206,7 @@ code.
 
 ```bash
 agentctl enqueue OWNER/REPO 12                          # an issue
+agentctl enqueue OWNER/REPO 12 --priority               # ...ahead of the unmarked queued jobs
 agentctl enqueue OWNER/REPO 34 --kind review            # an existing PR at its current head
 agentctl enqueue OWNER/REPO 34 --kind review --parent <jobid>
 agentctl retry <jobid> [--agent claude]                 # fresh worktree, reset attempts, maybe swap agent

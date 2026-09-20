@@ -111,6 +111,12 @@ PUBLISH_WORKFLOW = 'deploy-image.yml'
 # repository, or - for an issue filed in PUBLISH_REPO itself - the first
 # github.com/<owner>/<repo> URL in its body.
 INTAKE_LABELS = {'agent-ready': 'issue', 'agent-publish': 'publish'}
+# A modifier, never an intake label by itself. On an issue that is already
+# agent-ready or agent-publish it puts that ticket at the front of the queue -
+# which matters here precisely because the worker runs ONE job at a time, so
+# "next" and "in three hours" are the same distinction. Adding or removing it on
+# a ticket that is already queued takes effect on the following poll.
+PRIORITY_LABEL = 'agent-priority'
 # The owner drives the queue from a phone by commenting on the issue they are
 # already looking at. A command is a comment that STARTS with one of these verbs,
 # written by the owner, and nothing else is ever read out of a comment.
@@ -211,9 +217,10 @@ JOBS_SCHEMA = '''(
       session TEXT NOT NULL DEFAULT '', progress TEXT NOT NULL DEFAULT '',
       stalls INTEGER NOT NULL DEFAULT 0, source_repo TEXT NOT NULL DEFAULT '',
       phase TEXT NOT NULL DEFAULT '', reviews INTEGER NOT NULL DEFAULT 0,
+      priority INTEGER NOT NULL DEFAULT 0,
       UNIQUE(repo,kind,number,revision,source_repo))'''
 JOBS_COLUMNS = ('id,repo,kind,number,revision,agent,status,payload,created,updated,detail,'
-                'attempts,pr,session,progress,stalls,phase,reviews')
+                'attempts,pr,session,progress,stalls,phase,reviews,priority')
 
 
 def database():
@@ -239,7 +246,8 @@ def database():
                              ('progress', "TEXT NOT NULL DEFAULT ''"),
                              ('stalls', 'INTEGER NOT NULL DEFAULT 0'),
                              ('phase', "TEXT NOT NULL DEFAULT ''"),
-                             ('reviews', 'INTEGER NOT NULL DEFAULT 0')):
+                             ('reviews', 'INTEGER NOT NULL DEFAULT 0'),
+                             ('priority', 'INTEGER NOT NULL DEFAULT 0')):
         if name not in columns:
             db.execute(f'ALTER TABLE jobs ADD COLUMN {name} {definition}')
     if 'source_repo' not in columns:
@@ -540,17 +548,17 @@ def prepared_job(kind, issue_repo, number):
             'source_repo': issue_repo, 'role': 'author', 'payload': payload}
 
 
-def insert_job(db, kind, spec, agent, intake=''):
+def insert_job(db, kind, spec, agent, intake='', priority=0):
     payload = dict(spec['payload'])
     if intake:
         # Only jobs the poll created are ever dropped when their label disappears.
         payload['intake'] = intake
     now = time.time()
     db.execute("""INSERT OR IGNORE INTO jobs
-      (id,repo,kind,number,revision,agent,status,payload,created,updated,source_repo)
-      VALUES (?,?,?,?,?,?,'queued',?,?,?,?)""",
+      (id,repo,kind,number,revision,agent,status,payload,created,updated,source_repo,priority)
+      VALUES (?,?,?,?,?,?,'queued',?,?,?,?,?)""",
                (uuid.uuid4().hex[:16], spec['repo'], kind, spec['number'], spec['revision'],
-                agent, json.dumps(payload), now, now, spec['source_repo']))
+                agent, json.dumps(payload), now, now, spec['source_repo'], 1 if priority else 0))
     db.commit()
     return db.execute('SELECT id,status FROM jobs WHERE repo=? AND kind=? AND number=? AND '
                       'revision=? AND source_repo=?',
@@ -558,7 +566,7 @@ def insert_job(db, kind, spec, agent, intake=''):
                        spec['source_repo'])).fetchone()
 
 
-def enqueue(name, number, kind, parent=''):
+def enqueue(name, number, kind, parent='', priority=0):
     spec = prepared_job(kind, name, number)
     cfg = project(spec['repo'])
     if parent:
@@ -569,24 +577,53 @@ def enqueue(name, number, kind, parent=''):
                 raise RuntimeError('No such job to attach this review to: ' + parent)
         spec['payload'] = dict(spec['payload'], parent=parent)
     with database() as db:
-        row = insert_job(db, kind, spec, cfg[spec['role']])
+        row = insert_job(db, kind, spec, cfg[spec['role']], priority=priority)
     print(dict(row))
 
 
 def already_tracked(db, kind, number, issue_repo):
-    """True when this issue already has a job row, in any status.
+    """The existing job row for this issue, in any status, or None.
 
     Keyed on the issue - where it was filed and its number - because that is the
     only identity that is stable for every kind of job. For a publish job the
     repository worked in is the one being published, so it cannot serve as the key.
     """
     if kind == 'publish':
-        found = db.execute("SELECT id FROM jobs WHERE kind='publish' AND number=? AND source_repo=?",
-                           (number, issue_repo)).fetchone()
-    else:
-        found = db.execute('SELECT id FROM jobs WHERE kind=? AND number=? AND repo=?',
-                           (kind, number, issue_repo)).fetchone()
-    return found is not None
+        return db.execute("SELECT id,status,priority FROM jobs WHERE kind='publish' AND number=? "
+                          'AND source_repo=?', (number, issue_repo)).fetchone()
+    return db.execute('SELECT id,status,priority FROM jobs WHERE kind=? AND number=? AND repo=?',
+                      (kind, number, issue_repo)).fetchone()
+
+
+def reprioritise(db, job, priority, dry_run):
+    """Carry a change of the priority label onto a job the poll already queued.
+
+    The label is most useful *after* the fact - a ticket becomes urgent while it
+    sits behind three others - so the poll re-reads it every tick rather than
+    only at intake. A job that is already running is left alone: its place in the
+    queue is no longer a question.
+    """
+    priority = 1 if priority else 0
+    if job['priority'] == priority or job['status'] != 'queued':
+        return
+    verb = 'would move' if dry_run else 'moved'
+    where = 'to the front of the queue' if priority else 'back into the queue order'
+    if not dry_run:
+        db.execute('UPDATE jobs SET priority=?,updated=? WHERE id=?',
+                   (priority, time.time(), job['id']))
+        db.commit()
+    print(f'{verb} {job["id"]} {where}')
+
+
+def ensure_priority_label(repo):
+    """Make the label exist in a repository the moment it has a ticket to mark.
+
+    Nobody can add a label GitHub does not offer, least of all from a phone, so
+    the first queued issue in a repository creates it. Best effort; an existing
+    label makes this fail, which is exactly as harmless as it sounds.
+    """
+    gh_quiet(['label', 'create', PRIORITY_LABEL, '--repo', repo, '--color', 'd93f0b',
+              '--description', 'Run this ticket before the others in the queue'])
 
 
 def auto_register(name, facts):
@@ -599,10 +636,13 @@ def auto_register(name, facts):
              auto_review=values.get('auto_review', True))
 
 
-def intake_one(db, kind, issue_repo, number, title, label, dry_run):
+def intake_one(db, kind, issue_repo, number, title, label, priority, dry_run):
     """Register and queue one labelled issue. Returns 1 if it was (or would be) queued."""
-    # The issue itself is the identity, so nothing is fetched for one already tracked.
-    if already_tracked(db, kind, number, issue_repo):
+    # The issue itself is the identity, so nothing is fetched for one already
+    # tracked - only its place in the queue is still open to change.
+    tracked = already_tracked(db, kind, number, issue_repo)
+    if tracked is not None:
+        reprioritise(db, tracked, priority, dry_run)
         return 0
     spec = prepared_job(kind, issue_repo, number)
     working = spec['repo']
@@ -631,11 +671,13 @@ def intake_one(db, kind, issue_repo, number, title, label, dry_run):
               + (f' until {clock(stop[1])}' if stop[1] else ''))
         return 0
     extra = (' -> make ' + working + ' deployable') if kind == 'publish' else ''
+    extra += ' [priority]' if priority else ''
     if dry_run:
         print(f'would queue {kind} {issue_repo}#{number} in {working} for {agent}{extra}'
               f'  {title[:60]}')
         return 1
-    row = insert_job(db, kind, spec, agent, intake=label)
+    ensure_priority_label(issue_repo)
+    row = insert_job(db, kind, spec, agent, intake=label, priority=priority)
     react(issue_repo, number, 'queued')
     print(f'{row["id"]} {row["status"]} {kind} {issue_repo}#{number} in {working} '
           f'for {agent}{extra}')
@@ -644,7 +686,7 @@ def intake_one(db, kind, issue_repo, number, title, label, dry_run):
 
 def drop_unlabelled(db, found, searched, dry_run):
     """Forget queued jobs whose label was removed. Running work is never touched."""
-    live = {(kind, repo, number) for kind, repo, number, _title, _label in found}
+    live = {(kind, repo, number) for kind, repo, number, _t, _l, _p in found}
     dropped = 0
     for job in list(db.execute("SELECT * FROM jobs WHERE status='queued'")):
         # Only kinds whose search actually succeeded, and only jobs the poll
@@ -665,6 +707,19 @@ def drop_unlabelled(db, found, searched, dry_run):
     return dropped
 
 
+def marked_priority(hit):
+    """Whether this search hit also carries the priority label.
+
+    `gh search issues` has returned labels as objects and, in older versions, as
+    plain strings; neither shape is worth a failed intake.
+    """
+    for entry in hit.get('labels') or []:
+        name = entry.get('name') if isinstance(entry, dict) else entry
+        if name == PRIORITY_LABEL:
+            return 1
+    return 0
+
+
 def poll(dry_run=False):
     """Queue work from labelled GitHub issues across every repository of OWNER.
 
@@ -676,7 +731,7 @@ def poll(dry_run=False):
         try:
             hits = gh_json(['search', 'issues', '--owner', OWNER, '--state', 'open',
                             '--label', label, '--limit', '100',
-                            '--json', 'repository,number,title,url,isPullRequest'])
+                            '--json', 'repository,number,title,url,isPullRequest,labels'])
         except (RuntimeError, ValueError, subprocess.TimeoutExpired) as error:
             print(f'{label}: search failed, existing jobs left alone ({error})')
             continue
@@ -685,8 +740,10 @@ def poll(dry_run=False):
             if hit.get('isPullRequest'):
                 continue
             found.append((kind, hit['repository']['nameWithOwner'], int(hit['number']),
-                          hit.get('title') or '', label))
-    found.sort(key=lambda hit: (hit[1], hit[2]))
+                          hit.get('title') or '', label, marked_priority(hit)))
+    # Priority first, so a batch queued in one tick already carries the order the
+    # worker will take them in; within a rank, by repository and number as before.
+    found.sort(key=lambda hit: (-hit[5], hit[1], hit[2]))
     queued = 0
     with database() as db:
         # 'all' is the owner's master switch; no agent has been chosen at this point.
@@ -694,9 +751,10 @@ def poll(dry_run=False):
         if stop:
             print(f'Intake held: {stop[0]}' + (f' until {clock(stop[1])}' if stop[1] else ''))
             return
-        for kind, issue_repo, number, title, label in found:
+        for kind, issue_repo, number, title, label, priority in found:
             try:
-                queued += intake_one(db, kind, issue_repo, number, title, label, dry_run)
+                queued += intake_one(db, kind, issue_repo, number, title, label, priority,
+                                     dry_run)
             except (RuntimeError, ValueError, KeyError, OSError,
                     subprocess.TimeoutExpired) as error:
                 print(f'{issue_repo}#{number}: skipped: {error}')
@@ -1325,7 +1383,9 @@ def queue_review(db, job, cfg, url):
                                    "AND number=? AND status!='stale'", (job['repo'], number))):
             if old['revision'] != spec['revision']:
                 set_status(db, old['id'], 'stale', 'Superseded: the branch has a newer head')
-        row = insert_job(db, 'review', spec, reviewer)
+        # An urgent ticket whose review queues behind ordinary work is not urgent;
+        # the rank belongs to the ticket, and the review is part of it.
+        row = insert_job(db, 'review', spec, reviewer, priority=job['priority'])
         return f' (review {row["id"]} queued for {reviewer})'
     except Exception as error:                      # noqa: BLE001 - see below
         # The implementation already succeeded and its pull request is open. Failing
@@ -1386,7 +1446,10 @@ def work_once():
             projects = config()
             job = None
             deferred = {}
-            for candidate in db.execute("SELECT * FROM jobs WHERE status='queued' ORDER BY created"):
+            # The one worker slot is the scarce thing here, so this ORDER BY is
+            # the whole of what `agent-priority` means.
+            for candidate in db.execute("SELECT * FROM jobs WHERE status='queued' "
+                                        'ORDER BY priority DESC, created'):
                 if not projects.get(candidate['repo'], {}).get('enabled'):
                     continue
                 stop = blocked_until(db, candidate['agent'])
@@ -1714,6 +1777,10 @@ def status():
         counts = {row['status']: row['n'] for row in
                   db.execute('SELECT status, COUNT(*) n FROM jobs GROUP BY status')}
         print('Queue:  ' + (', '.join(f'{k}={v}' for k, v in sorted(counts.items())) or 'empty'))
+        for job in db.execute("SELECT id,repo,number,kind FROM jobs WHERE status='queued' "
+                              'AND priority>0 ORDER BY created'):
+            print(f'  {job["id"]} {job["repo"]}#{job["number"]} ({job["kind"]}): '
+                  f'{PRIORITY_LABEL}, ahead of the rest')
         for job in db.execute("SELECT id,repo,number,reviews,phase FROM jobs "
                               "WHERE phase='repair' OR (status='blocked' AND reviews>0)"):
             print(f'  {job["id"]} {job["repo"]}#{job["number"]}: {job["phase"] or "blocked"} '
@@ -1854,6 +1921,9 @@ def job_summary(job, brief=False):
              + (f', phase {job["phase"]}' if job['phase'] else ''),
              f'{job["agent"]}, attempt {job["attempts"]}'
              + (f', {job["reviews"]} NO-GO review(s) of {MAX_REVIEWS}' if job['reviews'] else '')]
+    if job['status'] == 'queued' and job['priority']:
+        # The label is silent by itself; this is where the owner finds out it took.
+        lines.append('`' + PRIORITY_LABEL + '`: ahead of every ticket that is not marked')
     if job['pr']:
         lines.append(job['pr'])
     if job['detail'] and not brief:
@@ -2296,6 +2366,9 @@ def main():
                             'starts a repair round on that ticket instead of only reporting')
     queue.add_argument('--kind', choices=['issue', 'review', 'publish'], default='issue',
                        help="publish routes the job to " + PUBLISH_REPO + " and packages REPO")
+    queue.add_argument('--priority', action='store_true',
+                       help='run this one before the queued jobs that are not marked; the same '
+                            'rank the ' + PRIORITY_LABEL + ' label gives an issue')
     sub.add_parser('work-once')
     health = sub.add_parser('doctor', help='check the logins, disk, timers and queue')
     health.add_argument('--post', action='store_true',
@@ -2340,7 +2413,7 @@ def main():
     elif args.action == 'enqueue':
         if args.parent and args.kind != 'review':
             raise ValueError('--parent only applies to a review')
-        enqueue(args.repo, args.number, args.kind, args.parent)
+        enqueue(args.repo, args.number, args.kind, args.parent, args.priority)
     elif args.action == 'work-once':
         work_once()
     elif args.action == 'doctor':
@@ -2362,7 +2435,8 @@ def main():
     elif args.action == 'jobs':
         with database() as db:
             for job in db.execute('SELECT id,repo,source_repo,kind,number,agent,status,phase,'
-                                  'attempts,reviews,stalls,pr,detail FROM jobs ORDER BY created'):
+                                  'attempts,reviews,stalls,priority,pr,detail FROM jobs '
+                                  'ORDER BY created'):
                 print(json.dumps(dict(job)))
 
 

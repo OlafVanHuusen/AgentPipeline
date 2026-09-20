@@ -46,6 +46,9 @@ Installed. Both timers are installed but NOT enabled; nothing happens until you 
 Intake is opt-in per issue, by label:
   agent-ready    implement this ticket in the repository holding the issue
   agent-publish  publish a repository as an app; the PR always lands in SurfaceDump
+  agent-priority alongside either one: run this ticket before the others waiting.
+                 Read on every poll, so it moves a ticket that is already queued,
+                 and taking it off puts the ticket back in the ordinary order.
 An unregistered repository is registered automatically, on its detected default
 branch. Change what a new repository is registered with under "_defaults" in
 ~/.local/share/remote-agents/repositories.json.

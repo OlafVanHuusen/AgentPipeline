@@ -41,8 +41,8 @@ Windows repo is the source of truth; `OlafVanHuusen/remoteClaudeCode` on `main` 
 issue labelled agent-ready / agent-publish
   │ agent-poll.timer, 10 min — one gh search per label across all repositories
   ▼ registers an unknown repository on its DETECTED default branch; dedupes on the issue
-queue row in queue.sqlite3
-  │ agent-worker.timer, 10 min — one job at a time behind a flock
+queue row in queue.sqlite3        agent-priority on the issue puts this row at the front
+  │ agent-worker.timer, 10 min — one job at a time behind a flock, priority first then oldest
   ▼ git worktree on agent/<kind>-…-<jobid>; one headless turn (claude -p / codex exec)
 pull request ──► review job for the OTHER provider
                    GO      → phase=approved, owner merges
@@ -66,8 +66,17 @@ if the deploy fails, is rolled back, or comes back up
   ▼ owner adds one public hostname in Cloudflare Zero Trust. Nothing is reachable until then.
 ```
 
-The two labels: `agent-ready` runs the ticket in the repository holding the issue. `agent-publish`
-makes the repository *being published* deployable — a PR there adding a Dockerfile, an image
+A third label, `agent-priority`, is a modifier rather than an intake label: on an issue that is
+already `agent-ready` or `agent-publish` it sets `jobs.priority`, which is the entire `ORDER BY` the
+worker selects on. It is read on **every** poll, not only at intake, so labelling a ticket that has
+been queued for an hour still moves it, and unlabelling it puts it back. A running job is never
+re-ranked. The review a marked ticket spawns inherits the rank, because an urgent ticket whose
+review queues behind ordinary work is not urgent. The label is created in a repository the first
+time the poll queues anything there — nobody can pick a label GitHub does not offer, least of all
+from a phone.
+
+The two intake labels: `agent-ready` runs the ticket in the repository holding the issue.
+`agent-publish` makes the repository *being published* deployable — a PR there adding a Dockerfile, an image
 workflow and `deploy.json`. Nothing is ever vendored into another repo, and nothing
 written into one names the host, the domain or the tunnel: the Cloudflare step reaches the
 owner as a comment on their own issue instead.
@@ -111,6 +120,11 @@ owner as a comment on their own issue instead.
   `gh`, and the failure is invisible from a login shell. Both wrappers export PATH themselves.
 - **A container that chowns its volume takes it away from `claudedev`.** MoodSwings drops to `node`
   (uid 1000 = `neo` on the host), so the deployer must tolerate a directory it can no longer chmod.
+- **A sync from the Windows repo carries CRLF.** git checks the tree out with `core.autocrlf`,
+  so `tar | ssh` lands a carriage return at the end of every line of every `.py` and
+  `.sh`. The symptom is not a warning: `install-user.sh` dies on its second line with
+  `set: pipefail: invalid option name`, because the option it really read ends in one.
+  Strip them after extracting - the sync command in OPERATIONS.md does.
 - **`rm` and `mv` are blocked for agent jobs**; a real run worked around it with `find -delete`.
 - **Ports in use:** 22, 139, 445, 3000 (rps-frontend), 8001/8081 (unstable-unicorns), 8080
   (rps-backend). Production is never part of a managed stack.
@@ -141,6 +155,19 @@ deploy alert this system has ever sent**. The tick after that printed `holding s
 the current image failed already` instead of redeploying — the flap is really gone. Restoring the
 port cleared `refused`, deployed the new digest, posted the recovery comment and flipped the issue
 reaction from `confused` to `hooray`. Both halves are proven on the real host now, not in a unit test.
+
+Then **`agent-priority`, on 2026-09-20**, with the worker timer off so no subscription was spent.
+`gh search issues --json labels` does return each hit's labels, as objects carrying `name` — the one
+thing about this that no unit test could settle. Two throwaway tickets in SurfaceDump queued as
+ordinary work, the **newer** of the two was labelled, and the next poll printed `moved … to the
+front of the queue` and put it first; taking the label off printed `moved … back into the queue
+order` and restored it. Unprompted, `agent-commands.timer` picked up a `/status` comment two minutes
+later and replied with the `agent-priority: ahead of every ticket that is not marked` line — the
+phone path, start to finish, with nobody driving it. Closing both test issues let the ordinary
+`label removed` path drop the jobs. The live schema migration added `priority` to a real
+`queue.sqlite3` and kept all 22 existing rows. What is *not* proven is `work_once` actually choosing
+the marked row on a live host: that would have cost an agent turn, so it was verified by running the
+worker's exact `ORDER BY priority DESC, created` against the live database, and by unit test.
 
 ## Not proven
 

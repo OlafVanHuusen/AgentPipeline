@@ -6,6 +6,7 @@ repository on the account, on two $20/month subscriptions, with no API billing.
 
 ```
 issue labelled agent-ready       Claude implements → PR → Codex reviews → GO/NO-GO
+   + agent-priority              that ticket goes first; the worker runs one job at a time
 issue labelled agent-publish     PR making that repository deployable (Dockerfile, workflow, manifest)
                                  ↓ owner merges
                                  GitHub Action builds the image → the Surface deploys it in ~2 min
@@ -31,7 +32,7 @@ Proven end to end on 2026-09-19: issue to public URL in about ten minutes, inclu
 | `agentctl.py` | the controller: registry, intake, SQLite queue, worker, review and repair loop, and the comment command channel |
 | `deployctl.py` | the deployer: manifests, ports, volumes, Compose, health checks, rollback |
 | `scripts/`, `services/` | user-level installers and the systemd units |
-| `tests/` | 145 tests; the agentctl ones need Linux (`fcntl`) |
+| `tests/` | 172 tests; the agentctl ones need Linux (`fcntl`) |
 
 The controller runs as `claudedev` on an Ubuntu Surface with no sudo. This repository is the source
 of truth; the server is installed from it.
