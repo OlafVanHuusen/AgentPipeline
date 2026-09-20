@@ -18,6 +18,9 @@ a ticket that stops                → comment /retry <your decision> on the iss
 
 a deployed app that breaks       → the deployer files an agent-ready issue in that app's own
                                    repository, with its container log, and the loop above repairs it
+
+any open pull request            → its own stack at https://pr-<n>-<slug>.clicque.de, following
+  carrying a manifest              the branch, gone when the pull request is merged or closed
 ```
 
 Proven end to end on 2026-09-19: issue to public URL in about ten minutes, including one automatic
@@ -33,9 +36,9 @@ Proven end to end on 2026-09-19: issue to public URL in about ten minutes, inclu
 | [docs/TODO.md](docs/TODO.md) | what is next |
 | [deploy/templates/](deploy/templates/) | `PUBLISH.md` and the image workflow that go to app repositories |
 | `agentctl.py` | the controller: registry, intake, SQLite queue, worker, review and repair loop, and the comment command channel |
-| `deployctl.py` | the deployer: manifests, ports, volumes, Compose, health checks, rollback, and the watchdog that turns a broken app back into a ticket |
+| `deployctl.py` | the deployer: manifests, ports, volumes, Compose, health checks, rollback, pull request previews, and the watchdog that turns a broken app back into a ticket |
 | `scripts/`, `services/` | user-level installers and the systemd units |
-| `tests/` | 193 tests; the agentctl ones need Linux (`fcntl`) |
+| `tests/` | 219 tests; the agentctl ones need Linux (`fcntl`) |
 
 The controller runs as `claudedev` on an Ubuntu Surface with no sudo. This repository is the source
 of truth; the server is installed from it.

@@ -131,7 +131,7 @@ class ManifestTests(unittest.TestCase):
 
     def test_a_compose_file_in_the_repository_wins_over_a_generated_one(self):
         # The `probe` canary and anything with unusual needs keep their own file.
-        self.declare('probe', port=8199)
+        self.declare('probe', port=8198)
         apps, problems = app.load_apps(self.work)
         self.assertEqual(problems, [])
         self.assertEqual(apps[0]['compose'], self.work / 'apps' / 'probe' / 'compose.yml')
@@ -1077,6 +1077,391 @@ class WatchdogTests(unittest.TestCase):
         self.assertIn('UNHEALTHY', line)
         self.assertEqual(len(self.created(calls)), 1)
         self.assertEqual(known['oldgame']['digest'], 'ghcr.io/o/g@sha256:old')
+
+
+class PreviewTests(unittest.TestCase):
+    """One stack per open pull request, and the one hostname they share."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.home = Path(self.temp.name)
+        self.env = patch.dict(os.environ, {'SURFACEDUMP_HOME': str(self.home),
+                                           'SURFACEDUMP_DATA': str(self.home / 'data'),
+                                           'SURFACEDUMP_SECRETS': str(self.home / 'secrets')})
+        self.env.start()
+        self.work = self.home / 'repo'
+        (self.work / 'apps').mkdir(parents=True)
+        with contextlib.redirect_stdout(io.StringIO()):
+            app.register('owner/OldGame', 'main', 'https://github.com/owner/OldGame/issues/4')
+
+    def tearDown(self):
+        self.env.stop()
+        self.temp.cleanup()
+
+    @staticmethod
+    def manifest(slug='oldgame', **overrides):
+        data = {'slug': slug, 'image': f'ghcr.io/owner/{slug}'}
+        data.update(overrides)
+        return json.dumps(data)
+
+    @staticmethod
+    def pull(number=7, repo='owner/OldGame', **overrides):
+        one = {'number': number, 'headRefOid': f'{number:040d}', 'headRefName': f'branch-{number}',
+               'title': 'a change', 'url': f'https://github.com/{repo}/pull/{number}',
+               'isDraft': False, 'isCrossRepository': False}
+        one.update(overrides)
+        return one
+
+    def gh(self, pulls=(), files=(), monorepo=()):
+        """A gh stub: `pr list` answers per repository, `pr view` the files."""
+        listed = {'owner/OldGame': [], app.REPOSITORY: []}
+        for one in pulls:
+            listed.setdefault(one['url'].split('/pull/')[0][len('https://github.com/'):],
+                              []).append(one)
+        for one in monorepo:
+            listed[app.REPOSITORY].append(one)
+
+        def answer(argv):
+            if argv[:2] == ['pr', 'list']:
+                return json.dumps(listed.get(argv[argv.index('--repo') + 1], []))
+            if argv[:2] == ['pr', 'view']:
+                return json.dumps({'files': [{'path': path} for path in files]})
+            return ''
+
+        return patch.object(app, 'quiet', side_effect=answer)
+
+    def reading(self, manifests):
+        """remote_file answering a {path: text} map at a pull request's head only.
+
+        Nothing is on the default branch, so these tests see previews and only
+        previews: the app itself being deployed as well is another test's
+        subject and would be noise in every assertion here.
+        """
+        return patch.object(app, 'remote_file', side_effect=lambda repo, path, ref: (
+            manifests.get(path) if len(ref) == 40 else None, ''))
+
+    def load(self, pulls=(), manifests=None, files=(), monorepo=()):
+        manifests = {'deploy.json': self.manifest()} if manifests is None else manifests
+        with self.gh(pulls, files, monorepo), self.reading(manifests), \
+             contextlib.redirect_stderr(io.StringIO()):
+            return app.load_apps(self.work, previews=True)
+
+    # --- what a preview is ------------------------------------------------
+
+    def test_an_open_pull_request_becomes_its_own_stack_on_its_own_commit(self):
+        apps, problems = self.load([self.pull(7)])
+        self.assertEqual(problems, [])
+        one = apps[0]
+        self.assertEqual(one['slug'], 'pr-7-oldgame')
+        self.assertEqual(one['image'], 'ghcr.io/owner/oldgame:' + f'{7:040d}')
+        self.assertEqual(one['hostname'], 'pr-7-oldgame.' + app.DOMAIN)
+        self.assertEqual(one['origin'], 'owner/OldGame#7')
+        self.assertEqual(one['preview']['url'], 'https://github.com/owner/OldGame/pull/7')
+        # Its port comes from the same pool, so it can never land on a live app.
+        self.assertTrue(app.PORT_RANGE[0] <= one['port'] < app.ROUTER_PORT)
+
+    def test_a_preview_borrows_the_values_but_never_the_data(self):
+        apps, _ = self.load([self.pull(7)], {'deploy.json': self.manifest(
+            secrets=['SESSION_KEY'], volumes={'data': '/app/data'})})
+        one = apps[0]
+        self.assertEqual(app.secrets_slug(one), 'oldgame')
+        self.assertEqual(app.env_file(app.secrets_slug(one)).name, 'oldgame.env')
+        # An unset value stops the preview exactly as it stops the app itself.
+        self.assertEqual(app.missing_secrets(one), ['SESSION_KEY'])
+        app.save_secrets(app.ensure_env_file('oldgame'), {'SESSION_KEY': 'value-here'})
+        self.assertEqual(app.missing_secrets(one), [])
+        # The data directory is the preview's own, and empty.
+        self.assertEqual(app.ensure_volumes(one), self.home / 'data' / 'pr-7-oldgame')
+        self.assertTrue((self.home / 'data' / 'pr-7-oldgame' / 'data').is_dir())
+
+    def test_an_app_can_refuse_to_be_previewed(self):
+        apps, problems = self.load([self.pull(7)], {'deploy.json': self.manifest(preview=False)})
+        self.assertEqual((apps, problems), ([], []))
+
+    def test_a_disabled_app_is_not_previewed_either(self):
+        apps, problems = self.load([self.pull(7)], {'deploy.json': self.manifest(enabled=False)})
+        self.assertEqual((apps, problems), ([], []))
+
+    def test_a_draft_and_a_fork_are_both_left_alone(self):
+        apps, _ = self.load([self.pull(7, isDraft=True), self.pull(8, isCrossRepository=True)])
+        self.assertEqual(apps, [])
+
+    def test_a_branch_without_a_manifest_is_silence_not_a_problem(self):
+        apps, problems = self.load([self.pull(7)], {})
+        self.assertEqual((apps, problems), ([], []))
+
+    def test_a_manifest_that_cannot_be_read_is_reported(self):
+        with self.gh([self.pull(7)]), \
+             patch.object(app, 'remote_file', side_effect=lambda repo, path, ref: (
+                 None, 'HTTP 500' if len(ref) == 40 else '')), \
+             contextlib.redirect_stderr(io.StringIO()):
+            apps, problems = app.load_apps(self.work, previews=True)
+        self.assertEqual(apps, [])
+        self.assertIn('could not read', problems[0])
+
+    def test_previews_can_be_switched_off_entirely(self):
+        with patch.object(app, 'PREVIEWS', False):
+            apps, problems = self.load([self.pull(7)])
+        self.assertEqual((apps, problems), ([], []))
+
+    def test_a_long_repository_name_still_makes_a_legal_slug(self):
+        slug = app.preview_slug(1234, 'a-very-long-application-name-indeed')
+        self.assertTrue(app.SLUG.match(slug), slug)
+        self.assertTrue(slug.startswith('pr-1234-'))
+
+    # --- the monorepo -----------------------------------------------------
+
+    def test_a_monorepo_pull_request_previews_the_directories_it_touches(self):
+        apps, problems = self.load(monorepo=[self.pull(3, repo=app.REPOSITORY)],
+                                   files=['apps/tetris/app.json', 'README.md'],
+                                   manifests={'apps/tetris/app.json': self.manifest('tetris')})
+        self.assertEqual(problems, [])
+        self.assertEqual([one['slug'] for one in apps], ['pr-3-tetris'])
+        self.assertEqual(apps[0]['origin'], app.REPOSITORY + '#3')
+
+    def test_an_app_with_its_own_compose_file_is_refused_rather_than_guessed_at(self):
+        apps, problems = self.load(
+            monorepo=[self.pull(3, repo=app.REPOSITORY)], files=['apps/tetris/app.json'],
+            manifests={'apps/tetris/app.json': self.manifest('tetris'),
+                       'apps/tetris/compose.yml': 'services: {}'})
+        self.assertEqual(apps, [])
+        self.assertIn('brings its own compose.yml', problems[0])
+
+    # --- the cap ----------------------------------------------------------
+
+    def test_the_cap_refuses_a_new_preview_and_never_a_running_one(self):
+        running = [self.pull(n) for n in (11, 12)]
+        fresh = self.pull(13)
+        with patch.object(app, 'PREVIEW_MAX', 2):
+            apps, problems = self.load(running + [fresh])
+        self.assertEqual(sorted(one['slug'] for one in apps),
+                         ['pr-11-oldgame', 'pr-12-oldgame'])
+        self.assertIn('over the preview cap', problems[0])
+        # Now 13 is the one already serving: it keeps its place, 11 loses it.
+        app.save_state({'pr-13-oldgame': {'port': 8103, 'digest': 'x', 'preview': {}}})
+        with patch.object(app, 'PREVIEW_MAX', 2):
+            apps, _ = self.load(running + [fresh])
+        self.assertIn('pr-13-oldgame', [one['slug'] for one in apps])
+
+    # --- ports and the router ---------------------------------------------
+
+    def test_the_router_port_is_never_handed_to_an_app(self):
+        apps, problems = app.assign_ports(
+            [{'slug': 'one', 'port': app.ROUTER_PORT}], {})
+        self.assertEqual(apps, [])
+        self.assertIn('preview router', problems[0])
+
+    def test_the_router_sends_each_hostname_to_its_own_port(self):
+        text = app.router_conf_text([('pr-7-oldgame.clicque.de', 8103),
+                                     ('pr-9-tetris.clicque.de', 8104)])
+        self.assertIn('server_name pr-7-oldgame.clicque.de;', text)
+        self.assertIn('proxy_pass http://127.0.0.1:8103;', text)
+        self.assertIn('proxy_pass http://127.0.0.1:8104;', text)
+        # The wildcard catches every name the tunnel has no entry for, so
+        # anything that is not a live preview has to be told no.
+        self.assertIn('default_server', text)
+        self.assertIn('return 404', text)
+        # Loopback only, exactly like every app it forwards to.
+        self.assertNotIn('listen 8199', text)
+        self.assertIn(f'listen 127.0.0.1:{app.ROUTER_PORT}', text)
+
+    def test_the_router_is_reloaded_when_the_set_of_previews_changes(self):
+        with patch.object(app, 'run') as ran:
+            app.route_previews([('pr-7-oldgame.clicque.de', 8103)])
+            first = [argv for argv, in [(call.args[0],) for call in ran.call_args_list]]
+        self.assertIn(['docker', 'exec', 'sd-preview-router', 'nginx', '-s', 'reload'], first)
+        # Same set, same config: brought up, never reloaded for nothing.
+        with patch.object(app, 'run') as ran:
+            app.route_previews([('pr-7-oldgame.clicque.de', 8103)])
+            again = [call.args[0] for call in ran.call_args_list]
+        self.assertNotIn(['docker', 'exec', 'sd-preview-router', 'nginx', '-s', 'reload'], again)
+
+    def test_the_router_comes_down_when_there_is_nothing_to_route(self):
+        with patch.object(app, 'run'):
+            app.route_previews([('pr-7-oldgame.clicque.de', 8103)])
+        with patch.object(app, 'run') as ran:
+            self.assertEqual(app.route_previews([]), '')
+            self.assertIn('down', ran.call_args.args[0])
+
+    # --- the lifetime of a preview ----------------------------------------
+
+    def preview_app(self, number=7):
+        (self.home / 'compose.yml').write_text('services: {}\n')
+        return {'slug': f'pr-{number}-oldgame', 'port': 8103, 'origin': f'owner/OldGame#{number}',
+                'image': f'ghcr.io/owner/oldgame:{number:040d}', 'issue': '',
+                'secrets_slug': 'oldgame', 'hostname': f'pr-{number}-oldgame.' + app.DOMAIN,
+                'compose': self.home / 'compose.yml', 'directory': self.home,
+                'volume_names': [], 'mounts': {}, 'env': {}, 'secrets': [],
+                'preview': {'repo': 'owner/OldGame', 'number': number,
+                            'url': f'https://github.com/owner/OldGame/pull/{number}',
+                            'sha': f'{number:040d}', 'base': 'oldgame', 'branch': 'b'}}
+
+    @staticmethod
+    def comments(fake):
+        """Every pull request comment body written through the patched subprocess."""
+        return [argv[argv.index('--body') + 1]
+                for argv in [call.args[0] for call in fake.run.call_args_list]
+                if argv[:3] == ['gh', 'pr', 'comment']]
+
+    def test_a_preview_that_comes_up_says_where_it_is_once(self):
+        known = {}
+        with patch.object(app, 'run', return_value=''), \
+             patch.object(app, 'digest_of', return_value='ghcr.io/owner/oldgame@sha256:a'), \
+             patch.object(app, 'compose'), \
+             patch.object(app, 'healthy', return_value=(True, 'HTTP 200')), \
+             patch.object(app, 'subprocess') as fake:
+            fake.run.return_value = subprocess.CompletedProcess([], 0, stdout='', stderr='')
+            app.reconcile(self.preview_app(), known)
+            told = self.comments(fake)
+            self.assertEqual(len(told), 1)
+            self.assertIn('https://pr-7-oldgame.' + app.DOMAIN, told[0])
+            # Never the issue that asked for the app: this is a branch.
+            self.assertEqual([argv for argv in [c.args[0] for c in fake.run.call_args_list]
+                              if argv[1:3] == ['issue', 'comment']], [])
+            fake.run.reset_mock()
+            app.reconcile(self.preview_app(), known)
+            self.assertEqual(self.comments(fake), [])
+        self.assertEqual(known['pr-7-oldgame']['url'], 'https://pr-7-oldgame.' + app.DOMAIN)
+
+    def test_an_image_that_is_still_building_is_a_wait_not_a_failure(self):
+        known = {'pr-7-oldgame': {'digest': 'ghcr.io/owner/oldgame@sha256:old', 'port': 8103,
+                                  'healthy': True, 'served': True, 'announced': True,
+                                  'origin': 'owner/OldGame#7'}}
+        with patch.object(app, 'run', side_effect=RuntimeError('manifest unknown')), \
+             patch.object(app, 'compose') as composer, \
+             patch.object(app, 'subprocess') as fake:
+            fake.run.return_value = subprocess.CompletedProcess([], 0, stdout='', stderr='')
+            line = app.reconcile(self.preview_app(), known)
+        self.assertIn('no image for', line)
+        # Nothing was torn down, nothing was said, and what was serving still is.
+        composer.assert_not_called()
+        self.assertEqual(self.comments(fake), [])
+        self.assertEqual(known['pr-7-oldgame']['digest'], 'ghcr.io/owner/oldgame@sha256:old')
+
+    def test_a_preview_that_will_not_come_up_is_reported_on_its_pull_request(self):
+        known = {}
+        with patch.object(app, 'run', return_value=''), \
+             patch.object(app, 'digest_of', return_value='ghcr.io/owner/oldgame@sha256:a'), \
+             patch.object(app, 'compose'), \
+             patch.object(app, 'healthy', return_value=(False, 'HTTP 502')), \
+             patch.object(app, 'subprocess') as fake:
+            fake.run.return_value = subprocess.CompletedProcess([], 0, stdout='', stderr='')
+            line = app.reconcile(self.preview_app(), known)
+            told = self.comments(fake)
+        self.assertIn('UNHEALTHY', line)
+        self.assertEqual(len(told), 1)
+        self.assertIn('HTTP 502', told[0])
+        # Never @s the owner: a branch that does not build is not an outage.
+        self.assertNotIn('@' + app.OWNER, told[0])
+
+    def test_a_preview_never_files_a_ticket_for_anyone_to_work_on(self):
+        known = {'pr-7-oldgame': {'digest': 'ghcr.io/owner/oldgame@sha256:a', 'port': 8103,
+                                  'healthy': True, 'served': True, 'announced': True,
+                                  'origin': 'owner/OldGame#7',
+                                  'preview': {'repo': 'owner/OldGame', 'number': 7}}}
+        with patch.object(app, 'run', return_value=''), \
+             patch.object(app, 'digest_of', return_value='ghcr.io/owner/oldgame@sha256:a'), \
+             patch.object(app, 'compose'), \
+             patch.object(app, 'healthy', return_value=(False, 'HTTP 500')), \
+             patch.object(app, 'subprocess') as fake:
+            fake.run.return_value = subprocess.CompletedProcess([], 0, stdout='', stderr='')
+            line = app.reconcile(self.preview_app(), known)
+            asked = [call.args[0] for call in fake.run.call_args_list]
+        self.assertEqual(line, 'pr-7-oldgame: already current')
+        self.assertEqual([argv for argv in asked if argv[1:3] == ['issue', 'create']], [])
+
+    def test_a_closed_pull_request_takes_its_preview_and_its_data_with_it(self):
+        data = self.home / 'data' / 'pr-7-oldgame'
+        (data / 'db').mkdir(parents=True)
+        (data / 'db' / 'file').write_text('x')
+        info = {'port': 8103, 'announced': True, 'digest': 'x',
+                'preview': {'repo': 'owner/OldGame', 'number': 7,
+                            'url': 'https://github.com/owner/OldGame/pull/7'}}
+        with patch.object(app, 'run') as ran, patch.object(app, 'subprocess') as fake:
+            fake.run.return_value = subprocess.CompletedProcess([], 0, stdout='', stderr='')
+            line = app.retire_preview('pr-7-oldgame', info, 'owner/OldGame#7 is closed')
+            told = self.comments(fake)
+        self.assertIn('preview down', line)
+        self.assertIn(['docker', 'compose', '-p', 'sd-pr-7-oldgame', 'down'],
+                      [call.args[0] for call in ran.call_args_list])
+        self.assertFalse(data.exists())
+        self.assertEqual(len(told), 1)
+        self.assertIn('taken down', told[0])
+
+    def test_a_sync_deploys_a_preview_and_puts_it_behind_the_router(self):
+        routed = []
+        with patch.object(app, 'checkout', return_value=self.work), \
+             patch.object(app, 'load_apps', return_value=([self.preview_app()], [])), \
+             patch.object(app, 'run', return_value=''), \
+             patch.object(app, 'digest_of', return_value='ghcr.io/owner/oldgame@sha256:a'), \
+             patch.object(app, 'compose'), \
+             patch.object(app, 'healthy', return_value=(True, 'HTTP 200')), \
+             patch.object(app, 'route_previews',
+                          side_effect=lambda routes: routed.append(routes) or ''), \
+             patch.object(app, 'subprocess') as fake, \
+             contextlib.redirect_stdout(io.StringIO()) as out:
+            fake.run.return_value = subprocess.CompletedProcess([], 0, stdout='', stderr='')
+            app.sync()
+        self.assertIn('deployed', out.getvalue())
+        self.assertEqual(routed, [[('pr-7-oldgame.' + app.DOMAIN, 8103)]])
+        self.assertEqual(app.state()['pr-7-oldgame']['preview']['number'], 7)
+
+    def running_preview(self):
+        app.save_state({'pr-7-oldgame': {
+            'port': 8103, 'digest': 'ghcr.io/owner/oldgame@sha256:a', 'healthy': True,
+            'served': True, 'announced': True, 'origin': 'owner/OldGame#7',
+            'preview': {'repo': 'owner/OldGame', 'number': 7, 'base': 'oldgame',
+                        'url': 'https://github.com/owner/OldGame/pull/7'}}})
+        data = self.home / 'data' / 'pr-7-oldgame'
+        data.mkdir(parents=True)
+        return data
+
+    def closing_sync(self, **extra):
+        """One sync in which owner/OldGame answers with no open pull requests."""
+        with self.gh(), self.reading({}), \
+             patch.object(app, 'checkout', return_value=self.work), \
+             patch.object(app, 'run') as ran, \
+             patch.object(app, 'route_previews', return_value=''), \
+             patch.object(app, 'subprocess') as fake, \
+             contextlib.redirect_stdout(io.StringIO()) as out, \
+             contextlib.redirect_stderr(io.StringIO()):
+            fake.run.return_value = subprocess.CompletedProcess([], 0, stdout='', stderr='')
+            app.sync()
+        return out.getvalue(), [call.args[0] for call in ran.call_args_list]
+
+    def test_a_merged_pull_request_takes_its_preview_down_on_the_next_sync(self):
+        data = self.running_preview()
+        printed, ran = self.closing_sync()
+        self.assertIn('is closed, preview down', printed)
+        self.assertIn(['docker', 'compose', '-p', 'sd-pr-7-oldgame', 'down'], ran)
+        self.assertNotIn('pr-7-oldgame', app.state())
+        self.assertFalse(data.exists())
+
+    def test_switching_previews_off_takes_the_running_ones_down(self):
+        self.running_preview()
+        with patch.object(app, 'PREVIEWS', False):
+            printed, ran = self.closing_sync()
+        self.assertIn('previews are switched off, preview down', printed)
+        self.assertNotIn('pr-7-oldgame', app.state())
+
+    def test_a_repository_that_did_not_answer_never_loses_its_previews(self):
+        # The pull request list failed this run. Tearing every preview down and
+        # bringing it back five minutes later is the worst of both answers.
+        app._LISTED.clear()
+        app._OPEN.clear()
+        app._CAPPED.clear()
+        app.save_state({'pr-7-oldgame': {'port': 8103, 'digest': 'x', 'origin': 'owner/OldGame#7',
+                                         'preview': {'repo': 'owner/OldGame', 'number': 7}}})
+        with patch.object(app, 'checkout', return_value=self.work), \
+             patch.object(app, 'load_apps', return_value=([], [])), \
+             patch.object(app, 'run') as ran, patch.object(app, 'route_previews',
+                                                           return_value=''), \
+             contextlib.redirect_stdout(io.StringIO()) as out:
+            app.sync()
+        self.assertIn('did not answer', out.getvalue())
+        self.assertIn('pr-7-oldgame', app.state())
+        self.assertEqual([call for call in ran.call_args_list
+                          if 'down' in call.args[0]], [])
 
 
 if __name__ == '__main__':

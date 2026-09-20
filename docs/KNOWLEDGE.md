@@ -67,6 +67,9 @@ if the deploy fails, is rolled back, or comes back up
   │ on the SAME tick it probes every app already up, on the image it is already running
   ▼ one that was healthy and now is not files an agent-ready issue in its OWN repository,
     carrying the container log — which re-enters this pipeline at the top
+  │ on the SAME tick it also reads every OPEN pull request of every source, and deploys the
+  ▼ ones carrying a manifest as pr-<n>-<slug>, pinned to the branch head, behind one wildcard
+    hostname; torn down when the pull request is merged or closed
   ▼ owner adds one public hostname in Cloudflare Zero Trust. Nothing is reachable until then.
 ```
 
@@ -107,6 +110,17 @@ owner as a comment on their own issue instead.
   afterwards never re-runs it.
 - **No agent signs its work.** Every prompt forbids `Co-Authored-By`, "Generated with", or any model
   name in a commit, PR or comment. Both CLIs add one by default, so it has to be said explicitly.
+- **A preview is a branch, not production.** It runs unreviewed code, so it never files a
+  ticket, never `@`-mentions the owner, never fails the 07:30 report and never touches the deployed
+  app's data — its volumes are its own and are deleted with it. It does share the app's values on
+  the host, because a preview waiting for a second copy of every secret is a preview nobody uses;
+  an app for which that trade is wrong says `"preview": false` and is never previewed.
+- **One wildcard hostname, one router, one level deep.** Cloudflare's Universal SSL covers
+  `*.clicque.de` and nothing below it, so a preview is `pr-7-app.clicque.de` rather than
+  `app.pr.clicque.de` — the second would need a paid certificate. One wildcard cannot carry a port
+  per name, so `sd-preview-router` (nginx on `localhost:8199`, host network because every app binds
+  loopback only) reads the `Host` header and forwards. The wildcard entry must sit **below** every
+  named app in the tunnel's hostname list, which is matched in order.
 - **A watchdog reports; it never repairs.** When an app that was serving stops serving, the
   deployer files a ticket and leaves the stack running: the container's own `restart:
   unless-stopped` is the recovery path. Tearing an app down because one health probe failed would
@@ -184,6 +198,13 @@ worker's exact `ORDER BY priority DESC, created` against the live database, and 
 - The watchdog and the ticket it files. Both sides are unit-tested — the probe, the
   one-ticket-per-outage bit, the redaction, the public-repository path — but no app has yet broken
   on this host *between* two deploys. TODO.md has the drill.
+- Pull request previews, end to end. Every part is unit-tested — the discovery, the cap, the
+  teardown, the router config, the shared env file, the image that is still building — and nothing
+  has yet been deployed from a real pull request. Two things have to happen on the host before it
+  can be: the wildcard public hostname added in Cloudflare (below the named apps), and each app's
+  image workflow updated to build on `pull_request` and push the `head.sha` tag. Until the workflow
+  is updated, a preview sits at `no image for <sha>` and nothing else happens. TODO.md has the
+  drill.
 
 ## Open
 

@@ -3,9 +3,11 @@
 
 Runs as the owner's automation, never inside an agent job: agents write the
 manifest and compose file in a pull request, the owner merges, and this brings
-the result up. Structurally bounded - it only ever touches Compose projects it
-named itself, only from `apps/` on the tracked branch, and only ports inside the
-reserved range - so it cannot reach the production website stacks.
+the result up. An OPEN pull request carrying a manifest gets a preview stack of
+its own, so the merge decision can be made against a URL. Structurally bounded -
+it only ever touches Compose projects it named itself, only from a manifest in a
+source it was told about, and only ports inside the reserved range - so it
+cannot reach the production website stacks.
 
 Standard library only.
 """
@@ -53,6 +55,19 @@ WATCH_TIMEOUT = 15
 # second name for the same thing is how the two would drift apart.
 TICKET_LABEL = 'agent-ready'
 TICKET_LOG_LINES = 60
+# One stack per open pull request that carries a manifest, so a reviewer opens a
+# URL instead of reading a diff. Capped because this host has 7.6 GB of RAM and a
+# preview is a whole container; the cap only ever refuses a NEW preview, so one
+# already serving is never torn down to make room for a newer branch.
+PREVIEWS = os.environ.get('SURFACEDUMP_PREVIEWS', '1').lower() not in ('0', 'no', 'off', 'false')
+PREVIEW_MAX = int(os.environ.get('SURFACEDUMP_PREVIEW_MAX', '3'))
+# Previews share ONE Cloudflare hostname - a wildcard, added once - and this
+# reverse proxy is what turns that one hostname back into the right port. It is a
+# managed stack like any other, so the sd- boundary still holds.
+ROUTER_SLUG = 'preview-router'
+ROUTER_IMAGE = os.environ.get('SURFACEDUMP_ROUTER_IMAGE', 'nginx:1.27-alpine')
+# The top of the reserved range, kept out of the pool so no app is ever given it.
+ROUTER_PORT = PORT_RANGE[1]
 # An app may raise its own deadline: a first start that seeds a volume or fetches
 # data legitimately takes longer than a restart. Capped so one slow app cannot eat
 # the deployer unit's own TimeoutStartSec and stall every other app behind it.
@@ -89,6 +104,24 @@ def secrets_home():
 
 def env_file(slug):
     return secrets_home() / (slug + '.env')
+
+
+def is_preview(app):
+    """Whether this app is a pull request preview rather than the app itself."""
+    return bool(app.get('preview'))
+
+
+def secrets_slug(app):
+    """Whose values this stack runs with: a preview borrows the app's own.
+
+    A preview with an env file of its own would sit waiting for values the owner
+    has already set once, which is the same as having no previews. The trade is
+    deliberate and written down: a preview runs unreviewed code with the real
+    values, and an app that cannot accept that says `"preview": false` in its
+    manifest. Its *data* is never shared - the preview gets its own empty
+    directories, so nothing it does can reach what production keeps.
+    """
+    return app.get('secrets_slug') or app['slug']
 
 
 def ensure_env_file(slug):
@@ -141,7 +174,7 @@ def missing_secrets(app):
     declared = app.get('secrets') or []
     if not declared:
         return []
-    values = load_secrets(env_file(app['slug']))
+    values = load_secrets(env_file(secrets_slug(app)))
     return [name for name in declared if not values.get(name, '').strip()]
 
 
@@ -221,6 +254,33 @@ def say(issue, body):
     return '' if result.returncode == 0 else f' (could not comment on {issue})'
 
 
+def say_pr(url, body):
+    """Comment on a pull request. Same contract as say(): best effort, never raises.
+
+    A separate gh noun rather than a flag on say(): `gh issue comment` refuses a
+    pull request URL, and a preview only ever speaks on the pull request it
+    belongs to - never on the issue that asked for the app.
+    """
+    try:
+        result = subprocess.run(['gh', 'pr', 'comment', url, '--body', body],
+                                text=True, capture_output=True, timeout=60)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        return f' (could not comment on {url}: {error})'
+    return '' if result.returncode == 0 else f' (could not comment on {url})'
+
+
+def announce_preview(app):
+    """Say on the pull request where its preview is. Once, like announce()."""
+    pull = app['preview']
+    return say_pr(pull['url'], (
+        f'Preview of `{pull["base"]}` from this pull request: https://{app["hostname"]}\n\n'
+        'It follows the head of this branch - every push builds a new image and the preview '
+        'picks it up within about five minutes - and it is taken down when this pull request '
+        f'is merged or closed. On the host it is `localhost:{app["port"]}`.\n\n'
+        'It runs with the values the owner has set for this app on the server, and with its own '
+        'empty data directories, so nothing it does touches what the deployed app keeps.'))
+
+
 # A deploy that succeeds says so on the issue the owner is already watching. A
 # deploy that fails used to say nothing at all, which made a broken deploy look
 # exactly like a slow one - and the only thing that ever mentioned it was the
@@ -245,9 +305,20 @@ def alert(app, entry, kind, detail):
     issue = app.get('issue')
     was = entry.get('alerted', '')
     entry['alerted'] = kind
-    if not issue or was == kind:
+    if was == kind:
         return ''
     headline, guidance = TROUBLE[kind]
+    if is_preview(app):
+        # Never @ the owner and never the app's own issue: a preview that will
+        # not come up is the pull request's problem, and the pull request is
+        # where the person who can fix it is already looking.
+        return say_pr(app['preview']['url'],
+                      f'The preview for this pull request {headline}.\n\n**{detail}**\n\n'
+                      'The deployed app is untouched - a preview is its own stack, its own port '
+                      'and its own data. Push a fix and the next reconcile tries again, within '
+                      'about five minutes.')
+    if not issue:
+        return ''
     react(issue, 'blocked')
     return say(issue, f'@{OWNER} `{app["slug"]}` {headline}.\n\n'
                       f'**{detail}**\n\n{guidance}\n\n'
@@ -258,7 +329,12 @@ def alert(app, entry, kind, detail):
 def recovered(app, entry):
     """Close the loop on an alert, so silence never has to be interpreted."""
     issue = app.get('issue')
-    if not issue or not entry.get('alerted'):
+    if not entry.get('alerted'):
+        return ''
+    if is_preview(app):
+        return say_pr(app['preview']['url'],
+                      f'The preview is up again: https://{app["hostname"]}')
+    if not issue:
         return ''
     react(issue, 'done')
     return say(issue, f'`{app["slug"]}` is healthy again and serving on '
@@ -316,7 +392,7 @@ def container_logs(app, image):
                         'SD_DATA': str(data_dir(app['slug']))})
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         return f'(the container log could not be read: {error})'
-    return redact(app['slug'], text)[-4000:] or '(the container has printed nothing)'
+    return redact(secrets_slug(app), text)[-4000:] or '(the container has printed nothing)'
 
 
 def file_ticket(app, entry, detail):
@@ -389,7 +465,13 @@ def watch(app, known):
     say healthy. The stack is deliberately left alone here - the container's own
     restart policy is the recovery path, and an app that has been up for a month
     must not be torn down over one bad tick.
+
+    A preview is never watched. It is a branch, not production: filing a ticket
+    would put a second agent on code that is already in review, and the pull
+    request is the place that breakage belongs.
     """
+    if is_preview(app):
+        return ''
     entry = known.setdefault(app['slug'], {})
     ok, detail = healthy(app, WATCH_TIMEOUT)
     if ok and entry.get('healthy', True):
@@ -505,24 +587,34 @@ def forget(repo):
     return 0
 
 
-def remote_manifest(repo, branch):
-    """(text, error). text is None when that repository has no manifest yet.
+def remote_file(repo, path, ref):
+    """(text, error) for one file at one ref. text is None when it is not there.
 
     One unreachable repository must never stop the reconcile, so even gh being
-    absent from PATH comes back as an error string rather than an exception.
+    absent from PATH comes back as an error string rather than an exception. A
+    ref is a branch name or a commit sha alike, which is what lets a pull
+    request's head be read exactly the way a default branch is.
     """
+    try:
+        result = subprocess.run(['gh', 'api', '-H', 'Accept: application/vnd.github.raw',
+                                 f'/repos/{repo}/contents/{path}?ref={ref}'],
+                                text=True, capture_output=True, timeout=60)
+    except (OSError, subprocess.SubprocessError) as error:
+        return None, str(error)[:200]
+    if not result.returncode:
+        return result.stdout, ''
+    output = ' '.join((result.stdout + result.stderr).split())
+    if '404' in output or 'Not Found' in output:
+        return None, ''
+    return None, output[:200]
+
+
+def remote_manifest(repo, ref):
+    """(text, error) for a repository's own manifest, under either of its names."""
     for name in MANIFEST_NAMES:
-        try:
-            result = subprocess.run(['gh', 'api', '-H', 'Accept: application/vnd.github.raw',
-                                     f'/repos/{repo}/contents/{name}?ref={branch}'],
-                                    text=True, capture_output=True, timeout=60)
-        except (OSError, subprocess.SubprocessError) as error:
-            return None, str(error)[:200]
-        if not result.returncode:
-            return result.stdout, ''
-        output = ' '.join((result.stdout + result.stderr).split())
-        if '404' not in output and 'Not Found' not in output:
-            return None, output[:200]
+        text, error = remote_file(repo, name, ref)
+        if text is not None or error:
+            return text, error
     return None, ''
 
 
@@ -561,6 +653,8 @@ def validate(slug, data, origin):
     if not isinstance(data, dict):
         return None, f'{origin}: the manifest is not a JSON object'
     app = dict(data, slug=slug, origin=origin)
+    if slug == ROUTER_SLUG:
+        return None, f'{origin}: {ROUTER_SLUG} is the deployer\'s own stack; pick another slug'
     if not SLUG.match(slug or '') or data.get('slug', slug) != slug:
         return None, (f'{origin}: slug must be lowercase letters, digits and dashes, at most 32 '
                       'characters, and match where the manifest lives')
@@ -600,6 +694,11 @@ def validate(slug, data, origin):
         return None, f'{slug}: volumes must be a list of names or a name-to-path mapping'
     app['volume_names'] = sorted(app['mounts']) or sorted(volumes)
     app['hostname'] = data.get('hostname') or f'{slug}.{DOMAIN}'
+    # Normalised out of the manifest rather than left in it: `preview` in the
+    # app dict means "this IS a preview", and a manifest must not be able to
+    # claim that about the deployed app by writing the key itself.
+    app['previewable'] = data.get('preview', True) is not False
+    app.pop('preview', None)
     return app, None
 
 
@@ -652,7 +751,10 @@ def write_compose(app):
 
 def assign_ports(apps, known):
     """Give every app a stable host port. A running app is never moved."""
-    taken, keep, problems = {}, [], []
+    # The preview router is not an app and never appears in this list, so its
+    # port is claimed here rather than discovered: an app given 8199 would take
+    # the one hostname every preview is reached through off the air.
+    taken, keep, problems = {ROUTER_PORT: 'the preview router'}, [], []
     for app in apps:
         pinned = app.get('port') or known.get(app['slug'], {}).get('port')
         if not pinned:
@@ -683,8 +785,195 @@ def assign_ports(apps, known):
     return keep, problems
 
 
-def load_apps(work):
-    """Validated manifests from both sources. An invalid app is reported, not guessed at."""
+# Repositories whose open pull requests were read successfully this run. A
+# preview is torn down only when its repository ANSWERED and the pull request
+# was not in the list: one gh hiccup must never take every preview down and
+# bring it back five minutes later.
+_LISTED = set()
+# `repo#number` for every open pull request seen this run, and the slugs the cap
+# refused. Together they are the only two reasons a preview is ever taken down:
+# a manifest that could not be read this once is neither, so a transient error
+# leaves a running preview exactly where it is.
+_OPEN = set()
+_CAPPED = set()
+
+
+def open_pulls(repo):
+    """([pull, ...], error) - the open pull requests worth previewing.
+
+    Drafts are left out: the point of a preview is a reviewer opening a URL, and
+    a draft is the author saying there is nothing to review yet. So are pull
+    requests from a fork - their images cannot be built by the repository's own
+    workflow, and running a stranger's branch on this host is a different
+    decision than previewing one's own.
+    """
+    found = quiet(['pr', 'list', '--repo', repo, '--state', 'open', '--limit', '30', '--json',
+                   'number,headRefOid,headRefName,title,url,isDraft,isCrossRepository'])
+    if not found:
+        # quiet() cannot tell an empty list from a failure, and `gh` prints `[]`
+        # for the empty one. Nothing at all means the call did not work.
+        return [], 'could not list the open pull requests'
+    try:
+        pulls = json.loads(found)
+    except ValueError as error:
+        return [], f'unreadable pull request list ({error})'
+    if not isinstance(pulls, list):
+        return [], 'unreadable pull request list'
+    _LISTED.add(repo)
+    wanted = [pull for pull in pulls
+              if isinstance(pull, dict) and pull.get('number') and pull.get('headRefOid')
+              and not pull.get('isDraft') and not pull.get('isCrossRepository')]
+    _OPEN.update(f'{repo}#{pull["number"]}' for pull in wanted)
+    return wanted, ''
+
+
+def changed_apps(repo, number):
+    """Monorepo slugs a pull request touches, read from the files it changes."""
+    found = quiet(['pr', 'view', str(number), '--repo', repo, '--json', 'files'])
+    try:
+        files = json.loads(found or '{}').get('files') or []
+    except ValueError:
+        return []
+    slugs = set()
+    for item in files:
+        parts = str((item or {}).get('path') or '').split('/')
+        if len(parts) > 2 and parts[0] == 'apps' and SLUG.match(parts[1]):
+            slugs.add(parts[1])
+    return sorted(slugs)
+
+
+def preview_slug(number, base):
+    """`pr-<n>-<slug>`, trimmed to what a slug is allowed to be.
+
+    The number comes first so the name reads as one pull request at a glance in
+    `docker ps`; the base slug is what gets cut when the two together are too
+    long, because the number is the part that has to stay exact.
+    """
+    return f'pr-{number}-{base}'[:32].rstrip('-')
+
+
+def untagged(image):
+    """An image reference without its tag, so a preview can pin its own commit."""
+    head, sep, tail = image.rpartition(':')
+    return head if sep and '/' not in tail else image
+
+
+def as_preview(repo, pull, base_slug, text, origin):
+    """(app, problem) for one manifest read at a pull request's head.
+
+    At most one of the two is ever set, and both may be empty: an app that opts
+    out of previews is neither a preview nor a problem.
+    """
+    try:
+        data = json.loads(text)
+    except ValueError as error:
+        return None, f'{origin}: the manifest is not valid JSON ({error})'
+    base = str((data or {}).get('slug') or base_slug)
+    app, problem = validate(base, data, origin)
+    if problem:
+        return None, problem
+    if not app['previewable'] or not app.get('enabled', True):
+        return None, ''
+    slug = preview_slug(pull['number'], base)
+    if not SLUG.match(slug):
+        return None, f'{origin}: {slug} is not a usable name for a preview stack'
+    # The port is the deployer's to assign, always. A manifest that pins one pins
+    # it for the app itself, and two stacks of one app cannot share a port.
+    app.pop('port', None)
+    app.update(slug=slug, secrets_slug=base, hostname=f'{slug}.{DOMAIN}',
+               image=untagged(app['image']) + ':' + pull['headRefOid'],
+               directory=None, compose=None, issue='',
+               preview={'repo': repo, 'number': pull['number'], 'url': pull.get('url', ''),
+                        'sha': pull['headRefOid'], 'base': base,
+                        'branch': pull.get('headRefName', '')})
+    return app, None
+
+
+def pull_previews(repo, pull, monorepo):
+    """([app, ...], [problem, ...]) for one open pull request."""
+    sha, number = pull['headRefOid'], pull['number']
+    origin = f'{repo}#{number}'
+    if not monorepo:
+        text, error = remote_manifest(repo, sha)
+        if error:
+            return [], [f'{origin}: could not read {MANIFEST} at {sha[:7]} ({error})']
+        if text is None:
+            # A pull request in a repository whose publish manifest is not merged
+            # yet, or a branch that deletes it. Nothing to preview either way.
+            return [], []
+        app, problem = as_preview(repo, pull, '', text, origin)
+        return ([app] if app else []), ([problem] if problem else [])
+    found, problems = [], []
+    for slug in changed_apps(repo, number):
+        text, error = remote_file(repo, f'apps/{slug}/app.json', sha)
+        if error:
+            problems.append(f'{origin}: could not read apps/{slug}/app.json ({error})')
+            continue
+        if text is None:
+            # The pull request touches that directory without declaring an app: a
+            # README, or a deletion. Both are silence, not a problem.
+            continue
+        local, _ = remote_file(repo, f'apps/{slug}/compose.yml', sha)
+        if local is not None:
+            problems.append(f'{origin}: {slug} brings its own compose.yml, which a preview '
+                            'cannot run; only generated Compose files are previewed')
+            continue
+        app, problem = as_preview(repo, pull, slug, text, origin)
+        if problem:
+            problems.append(problem)
+        elif app:
+            found.append(app)
+    return found, problems
+
+
+def preview_apps(known):
+    """([app, ...], [problem, ...]) - one candidate per open pull request, capped."""
+    _LISTED.clear()
+    _OPEN.clear()
+    _CAPPED.clear()
+    if not PREVIEWS:
+        # Off means off, including for the ones already up: leaving them running
+        # with nothing watching their pull requests is the worst of both.
+        _CAPPED.update(slug for slug, info in known.items() if info.get('preview'))
+        return [], []
+    found, problems = [], []
+    for repo in sorted({REPOSITORY} | set(registry())):
+        pulls, error = open_pulls(repo)
+        if error:
+            problems.append(f'{repo}: {error}')
+            continue
+        for pull in pulls:
+            apps, trouble = pull_previews(repo, pull, repo == REPOSITORY)
+            found += apps
+            problems += trouble
+    keep, refused = cap_previews(found, known)
+    _CAPPED.update(one['slug'] for one in refused)
+    if refused:
+        problems.append('over the preview cap of %d, so not deployed: %s'
+                        % (PREVIEW_MAX, ', '.join(one['origin'] for one in refused)))
+    return keep, problems
+
+
+def cap_previews(previews, known):
+    """(keep, refused) - at most PREVIEW_MAX previews may run at once.
+
+    Ordered so a preview already serving keeps its place and the cap only ever
+    refuses a new one. A reviewer's URL going dead because somebody opened
+    another pull request would make previews a thing you cannot rely on.
+    """
+    previews.sort(key=lambda one: (one['slug'] not in known,
+                                   one['preview']['repo'], one['preview']['number']))
+    edge = max(PREVIEW_MAX, 0)
+    return previews[:edge], previews[edge:]
+
+
+def load_apps(work, previews=False):
+    """Validated manifests from every source. An invalid app is reported, not guessed at.
+
+    `previews` is opt-in at the call site because it is the one source that
+    costs a round trip per open pull request: the two callers that reconcile or
+    report the whole host ask for it, and nothing else pays for it.
+    """
     found, problems = [], []
     for manifest in sorted((work / 'apps').glob('*/app.json')) if (work / 'apps').exists() else []:
         slug = manifest.parent.name
@@ -724,6 +1013,13 @@ def load_apps(work):
         app['compose'] = None
         app['issue'] = entry.get('issue', '')
         found.append(app)
+    known = state()
+    from_pulls, pull_problems = preview_apps(known) if previews else ([], [])
+    # Previews last: a slug collision between a preview and a real app is the
+    # preview's to lose, and `pr-` in front of every one of them makes it a
+    # collision between two pull requests or nothing at all.
+    found += from_pulls
+    problems += pull_problems
     claimed, apps = {}, []
     for app in found:
         if app['slug'] in claimed:
@@ -732,7 +1028,7 @@ def load_apps(work):
             continue
         claimed[app['slug']] = app['origin']
         apps.append(app)
-    apps, port_problems = assign_ports(apps, state())
+    apps, port_problems = assign_ports(apps, known)
     for app in apps:
         # An app that brought no Compose file gets one written for it.
         if app['compose'] is None:
@@ -754,7 +1050,7 @@ def compose(app, image, *action):
     return run(['docker', 'compose', '-p', PREFIX + app['slug'],
                 '-f', str(app['compose']), *action],
                cwd=app['directory'], env={'SD_IMAGE': image, 'SD_PORT': str(app['port']),
-                                          'SD_ENV_FILE': str(ensure_env_file(app['slug'])),
+                                          'SD_ENV_FILE': str(ensure_env_file(secrets_slug(app))),
                                           'SD_DATA': str(ensure_volumes(app))})
 
 
@@ -801,26 +1097,43 @@ def reconcile(app, known):
     carried = {'origin': app['origin'], 'announced': bool(entry.get('announced')),
                'alerted': entry.get('alerted', ''), 'ticket': entry.get('ticket', ''),
                'served': bool(entry.get('served'))}
+    if is_preview(app):
+        # Kept in the state file because it is what `sync` needs after the pull
+        # request is gone: which pull request to say the preview came down on,
+        # and which repository has to have answered before it may be taken down.
+        carried['preview'] = app['preview']
+        carried['url'] = 'https://' + app['hostname']
     if not app.get('enabled', True):
         if previous:
             compose(app, previous or app['image'], 'down')
         known.pop(slug, None)
         return f'{slug}: disabled, stack down'
-    ensure_env_file(slug)
+    ensure_env_file(secrets_slug(app))
     waiting = missing_secrets(app)
     if waiting:
         # Publishable, not yet configured. Nothing is started, so no port is
         # claimed and no container flaps; the next run brings it up by itself
         # once the owner has filled the file in. An already running stack keeps
         # running: a half-edited env file must not take a working app down.
-        known[slug] = {**known.get(slug, {}), 'port': app['port'], 'waiting': waiting,
-                       'origin': app['origin'], 'updated': time.time(),
+        known[slug] = {**known.get(slug, {}), **carried, 'port': app['port'],
+                       'waiting': waiting, 'updated': time.time(),
                        'detail': 'waiting for secrets: ' + ', '.join(waiting)}
         return (f'{slug}: waiting for secrets: ' + ', '.join(waiting)
                 + f' (run: deployctl secrets {slug} {waiting[0]}=...)')
     entry.pop('waiting', None)
     ensure_volumes(app)
-    run(['docker', 'pull', app['image']], timeout=1800)
+    try:
+        run(['docker', 'pull', app['image']], timeout=1800)
+    except RuntimeError as error:
+        if not is_preview(app):
+            raise
+        # A preview pins the pull request's head commit, and the image for a
+        # commit pushed two minutes ago is usually still being built. That is a
+        # wait, not a failure: whatever this preview is already serving keeps
+        # serving until the new image exists.
+        known[slug] = {**entry, **carried, 'port': app['port'], 'updated': time.time(),
+                       'detail': f'waiting for the image of {app["preview"]["sha"][:7]}'}
+        return f'{slug}: no image for {app["preview"]["sha"][:7]} yet ({error})'
     wanted = digest_of(app['image'])
     # `served` rather than `healthy`: the watchdog below writes `healthy` now, and
     # gating on it would make one bad probe redeploy - and, with no earlier digest
@@ -841,7 +1154,8 @@ def reconcile(app, known):
         known[slug] = {**carried, 'digest': wanted, 'port': app['port'], 'healthy': True,
                        'announced': True, 'served': True, 'updated': time.time(),
                        'detail': detail}
-        note = '' if carried['announced'] else announce(app)
+        announcing = announce_preview if is_preview(app) else announce
+        note = '' if carried['announced'] else announcing(app)
         note += recovered(app, carried)
         note += mend(app, known[slug], deployed=True)
         known[slug]['alerted'] = ''
@@ -862,9 +1176,111 @@ def reconcile(app, known):
     return f'{slug}: UNHEALTHY ({detail}); stack stopped, nothing to roll back to{note}'
 
 
+def router_conf_text(routes):
+    """The nginx config behind the one wildcard hostname all previews share.
+
+    Anything that is not a live preview gets a 404 rather than a guess: the
+    wildcard catches every name the tunnel has no explicit entry for, including
+    an app whose own hostname has not been added yet and every typo, and
+    forwarding those somewhere arbitrary would be worse than saying no.
+    """
+    lines = ['# Generated by deployctl. Rewritten whenever the set of previews changes.',
+             '# Reached through one wildcard Cloudflare hostname; see OPERATIONS.md.',
+             'map $http_upgrade $sd_upgrade {', '    default upgrade;', "    ''      close;", '}',
+             '', 'server {', f'    listen 127.0.0.1:{ROUTER_PORT} default_server;',
+             '    server_name _;', '    return 404 "No preview is serving this hostname.\\n";',
+             '}']
+    for hostname, port in routes:
+        lines += ['', 'server {', f'    listen 127.0.0.1:{ROUTER_PORT};',
+                  f'    server_name {hostname};',
+                  '    client_max_body_size 32m;',
+                  '    location / {',
+                  f'        proxy_pass http://127.0.0.1:{port};',
+                  '        proxy_http_version 1.1;',
+                  '        proxy_set_header Host $host;',
+                  '        proxy_set_header X-Real-IP $remote_addr;',
+                  '        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;',
+                  '        proxy_set_header X-Forwarded-Proto https;',
+                  '        proxy_set_header Upgrade $http_upgrade;',
+                  '        proxy_set_header Connection $sd_upgrade;',
+                  '        proxy_read_timeout 300s;',
+                  '    }', '}']
+    return '\n'.join(lines) + '\n'
+
+
+def router_compose_text():
+    return '\n'.join([
+        '# Generated by deployctl: the reverse proxy every pull request preview',
+        '# is reached through. Rewritten on every run; edit nothing here.',
+        'services:',
+        '  router:',
+        f'    image: {json.dumps(ROUTER_IMAGE)}',
+        f'    container_name: "{PREFIX}{ROUTER_SLUG}"',
+        '    restart: unless-stopped',
+        '    # Host networking, because every preview binds 127.0.0.1 only and a',
+        '    # bridged container cannot reach a loopback-only port on the host.',
+        '    # The config listens on 127.0.0.1 alone, so the LAN still cannot.',
+        '    network_mode: host',
+        '    volumes:',
+        '      - "${SD_ROUTER_CONF}:/etc/nginx/conf.d/default.conf:ro"',
+        '    logging:', '      driver: json-file', '      options:',
+        '        max-size: "10m"', '        max-file: "3"',
+        '    deploy:', '      resources:', '        limits:', '          memory: "64M"',
+    ]) + '\n'
+
+
+def route_previews(routes):
+    """Bring the router in line with the previews that are up. Returns a note.
+
+    Taken down when there is nothing to route: an idle proxy for a feature
+    nobody is using is 10 MB of this host's 7.6 GB, and a 404 from the tunnel
+    says the same thing as no listener at all.
+    """
+    directory = root() / 'generated' / ROUTER_SLUG
+    directory.mkdir(parents=True, exist_ok=True)
+    compose_path, conf_path = directory / 'compose.yml', directory / 'nginx.conf'
+    project, env = PREFIX + ROUTER_SLUG, {'SD_ROUTER_CONF': str(conf_path)}
+    if not routes:
+        if compose_path.exists():
+            run(['docker', 'compose', '-p', project, '-f', str(compose_path), 'down'],
+                cwd=directory, env=env, check=False)
+        return ''
+    text = router_conf_text(routes)
+    changed = not conf_path.exists() or conf_path.read_text() != text
+    if changed:
+        conf_path.write_text(text)
+    if not compose_path.exists() or compose_path.read_text() != router_compose_text():
+        compose_path.write_text(router_compose_text())
+    run(['docker', 'compose', '-p', project, '-f', str(compose_path), 'up', '-d'],
+        cwd=directory, env=env)
+    if changed:
+        # A reload rather than a restart, so the previews already being looked at
+        # keep their connections; nginx refuses a config it cannot parse and goes
+        # on serving the last one, which is the failure mode worth having.
+        run(['docker', 'exec', project, 'nginx', '-s', 'reload'], check=False)
+    return f'{ROUTER_SLUG}: {len(routes)} preview(s) routed on :{ROUTER_PORT}'
+
+
+def retire_preview(slug, info, reason):
+    """Take one preview down and forget everything it kept. Returns a report line."""
+    run(['docker', 'compose', '-p', PREFIX + slug, 'down'], check=False)
+    directory = data_dir(slug)
+    # Only ever a preview's own directory, and only ever one level under the data
+    # root: a deployed app's data is the one thing on this host that is not
+    # reproducible from a repository.
+    if info.get('preview') and directory.parent == data_home():
+        shutil.rmtree(directory, ignore_errors=True)
+    note = ''
+    pull = (info.get('preview') or {}).get('url')
+    if info.get('announced') and pull:
+        note = say_pr(pull, f'The preview at https://{slug}.{DOMAIN} has been taken down '
+                            f'({reason}). Its container, its port and its data are gone.')
+    return f'{slug}: {reason}, preview down{note}'
+
+
 def sync():
     work = checkout()
-    apps, problems = load_apps(work)
+    apps, problems = load_apps(work, previews=True)
     known = state()
     lines = []
     for app in apps:
@@ -883,13 +1299,40 @@ def sync():
     # source is really gone, not when one manifest read came back empty.
     registered = set(registry())
     for slug in [s for s in known if s not in {a['slug'] for a in apps}]:
-        origin = known[slug].get('origin', '')
+        info = known[slug]
+        pull = info.get('preview') or {}
+        if pull:
+            key = f'{pull.get("repo")}#{pull.get("number")}'
+            if slug in _CAPPED:
+                reason = ('previews are switched off' if not PREVIEWS
+                          else f'over the preview cap of {PREVIEW_MAX}')
+            elif pull.get('repo') in _LISTED and key not in _OPEN:
+                reason = f'{key} is closed'
+            else:
+                lines.append(f'{slug}: {pull.get("repo")} did not answer this run; leaving the '
+                             'preview alone')
+                continue
+            lines.append(retire_preview(slug, info, reason))
+            known.pop(slug, None)
+            continue
+        origin = info.get('origin', '')
         if origin in registered:
             lines.append(f'{slug}: no manifest on {origin} right now; leaving its stack alone')
             continue
         run(['docker', 'compose', '-p', PREFIX + slug, 'down'], check=False)
         known.pop(slug, None)
         lines.append(f'{slug}: no longer declared, stack down')
+    routes = sorted((one['hostname'], one['port']) for one in apps
+                    if is_preview(one) and known.get(one['slug'], {}).get('digest'))
+    try:
+        note = route_previews(routes)
+    except (RuntimeError, OSError, subprocess.TimeoutExpired) as error:
+        # Every preview is still running on its own port; only the one hostname
+        # that reaches them is not. That is a line in the report, not a reason
+        # to touch an app.
+        note = f'{ROUTER_SLUG}: FAILED {" ".join(str(error).split())[:200]}'
+    if note:
+        lines.append(note)
     save_state(known)
     for problem in problems:
         print('skipped ' + problem, file=sys.stderr)
@@ -911,7 +1354,8 @@ def status():
         when = time.strftime('%Y-%m-%d %H:%M', time.localtime(info.get('updated', 0)))
         print(f'{mark} {slug:<20} :{info.get("port")}  {when}  '
               f'{info.get("digest", "").split("@")[-1][:19]}  {info.get("detail", "")}'
-              + (f'  -> {info["ticket"]}' if info.get('ticket') else ''))
+              + (f'  -> {info["ticket"]}' if info.get('ticket') else '')
+              + (f'  -> {info["url"]}' if info.get('url') else ''))
     return 0
 
 
@@ -1000,7 +1444,7 @@ def main():
         return register(args.repo, args.branch, args.issue)
     if args.action == 'forget':
         return forget(args.repo)
-    apps, problems = load_apps(checkout())
+    apps, problems = load_apps(checkout(), previews=True)
     for app in apps:
         needs = ([f'secrets: {len(app["secrets"])}'] if app.get('secrets') else []) + \
                 ([f'volumes: {",".join(app["volume_names"])}'] if app.get('volume_names') else [])

@@ -1276,6 +1276,23 @@ class AgentTests(unittest.TestCase):
         # the detail already lives.
         self.assertNotIn('https://', note)
 
+    def test_a_preview_that_is_red_is_counted_but_never_wakes_the_owner(self):
+        # A preview belongs to a branch. It is worth a line in the report and it
+        # is not worth an alarm at 07:30, because nothing on the host is down.
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        home = Path(temp.name)
+        (home / 'state.json').write_text(json.dumps({
+            'hello': {'healthy': True},
+            'pr-7-hello': {'healthy': False, 'preview': {'repo': 'owner/hello', 'number': 7}}}))
+        with patch.dict(os.environ, {'SURFACEDUMP_HOME': str(home)}):
+            ok, note = app.apps_health()
+        self.assertTrue(ok)
+        self.assertIn('1 app(s) tracked', note)
+        self.assertIn('1 pull request preview(s)', note)
+        self.assertIn('preview(s) not up: pr-7-hello', note)
+        self.assertNotIn('NOT HEALTHY', note)
+
     def test_a_disabled_timer_is_a_problem_not_a_detail(self):
         self.healthy_probes()
         with patch.object(app, 'timer_health', return_value=(False, 'disabled')), \

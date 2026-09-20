@@ -5,15 +5,26 @@ on the real subscriptions, what is unit-tested only, and the open bugs.
 
 ## Next
 
-**Pull request preview deploys.** The deployer already picks a port, writes the Compose file,
-health-checks and rolls back. Point it at *open pull requests* carrying a `deploy.json`, not only at
-default branches, and each one gets its own stack at `pr-<n>-<slug>`, torn down when the pull
-request is merged or closed. One wildcard hostname in Cloudflare Zero Trust, added once, replaces
-the per-app click for previews — which is the whole point: a reviewer opens a URL instead of reading
-a diff. Needs: a second source of manifests in `deployctl sync`, a stack lifetime tied to the pull
-request's state, and a cap on how many previews may exist at once (this host has 7.6 GB of RAM).
-What used to block it is done: `healthy()` no longer calls a 5xx healthy, so a preview can no longer
-come up green while serving nothing but errors.
+**Turn previews on, on the real host.** The code is written and unit-tested; two things have to
+be done by hand before a single preview can come up, and neither can be done from here.
+
+1. **The wildcard hostname.** Cloudflare Zero Trust → Networks → Tunnels → the tunnel → Public
+   Hostname → Add: subdomain `*`, domain `clicque.de`, service `HTTP` → `localhost:8199`. Then drag
+   it to the **bottom** of the list — public hostnames match in order, and above a named app it
+   would swallow that app. Nothing else in Cloudflare changes, now or per preview.
+2. **The `pull_request` build, per repository.** A preview pulls the image tagged with the pull
+   request's head commit, so that tag has to exist before the merge. `deploy/templates/publish.yml`
+   is already updated for the monorepo — it needs copying into SurfaceDump — and the publish prompt
+   now asks for it in new repositories. An app whose workflow still builds only on `main` shows
+   `no image for <sha>` and nothing else happens, which is the safe way for this to be incomplete.
+
+Then the drill, on `hello` with the worker timer off: open a pull request that changes something
+visible, wait for the image, and check that one `sd-pr-<n>-hello` comes up, that the deployer
+comments the URL on the pull request exactly once, that the URL serves the branch and the app's own
+URL still serves `main`, that a second push moves the preview to the new commit, and that merging
+takes the stack and its data directory away and says so on the pull request. Worth checking as part
+of it that a fourth open pull request is refused by the cap rather than started, and that
+`deployctl status` shows the preview and its URL.
 
 **Prove the watchdog on the real host.** The watchdog and the ticket it files are unit-tested only.
 The drill has the same shape as the rollback one: break a deployed app *without* deploying anything

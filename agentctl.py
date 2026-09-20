@@ -1117,9 +1117,16 @@ PUBLISH_HEAD = (
     '2. A GitHub Actions workflow at `.github/workflows/{workflow}` that builds that Dockerfile and '
     'pushes it to `ghcr.io/{image}`, tagged both `latest` and the commit sha, on every push to '
     '{base} (plus `workflow_dispatch`). It needs `permissions: {{contents: read, packages: write}}` '
-    'and authenticates with the built-in `GITHUB_TOKEN` - never a new secret. If the repository '
-    'already publishes an image from its own workflow, leave that workflow alone and point the '
-    'manifest at the image it already produces.\n'
+    'and authenticates with the built-in `GITHUB_TOKEN` - never a new secret.\n'
+    '   It must ALSO run on `pull_request`, checking out '
+    '`${{{{ github.event.pull_request.head.sha || github.sha }}}}` and pushing ONLY the sha tag '
+    '- never `latest` - for that head commit. That tag is what lets the server put a preview '
+    'of the pull request on a URL before it is merged; moving `latest` from a pull request '
+    'would deploy an unmerged branch to the live app instead. A fork\'s pull request cannot '
+    'push to ghcr with the built-in token, so skip the job when '
+    '`github.event.pull_request.head.repo.full_name != github.repository`.\n'
+    '   If the repository already publishes an image from its own workflow, leave that workflow '
+    'alone and point the manifest at the image it already produces.\n'
     '3. A manifest at the repository root called `{manifest}`, valid JSON, no comments, of exactly '
     'this shape (values here are an example):\n')
 
@@ -1140,6 +1147,10 @@ PUBLISH_FIELDS = (
     'path inside the container: a database file, uploads, a cache, generated assets. Omit if the '
     'app keeps nothing.\n'
     '   `memory` a Compose memory limit; 512M unless the app plainly needs more.\n'
+    '   `preview` omit it. It defaults to true, and the server then puts every open pull request '
+    'on its own URL. Set it to false only if running unmerged code with this app\'s real '
+    'values on the server would be wrong - a preview shares those values, though never the '
+    'data.\n'
     '   `enabled` true.\n')
 
 PUBLISH_TAIL = (
@@ -2239,10 +2250,17 @@ def apps_health():
         known = json.loads(path.read_text())
     except (OSError, ValueError):
         return False, 'the deployer state file is unreadable'
+    previews = sorted(s for s, info in known.items() if info.get('preview'))
     waiting = sorted(s for s, info in known.items() if info.get('waiting'))
-    broken = sorted(s for s, info in known.items()
+    unwell = sorted(s for s, info in known.items()
                     if not info.get('healthy') and not info.get('waiting'))
-    note = f'{len(known)} app(s) tracked'
+    # A preview belongs to a branch, not to the host. One that is red is the
+    # pull request's business and must never be what wakes the owner at 07:30,
+    # so it is counted and named but does not fail this check.
+    broken = [s for s in unwell if s not in previews]
+    note = f'{len(known) - len(previews)} app(s) tracked'
+    if previews:
+        note += f'; {len(previews)} pull request preview(s)'
     if waiting:
         # Expected, not broken: it waits for the owner and claims no port.
         note += '; waiting for values: ' + ', '.join(waiting)
@@ -2251,6 +2269,8 @@ def apps_health():
         # line says what is being done about it rather than only that it is red.
         note += '; NOT HEALTHY: ' + ', '.join(
             s + (' (ticket filed)' if known[s].get('ticket') else '') for s in broken)
+    if len(unwell) > len(broken):
+        note += '; preview(s) not up: ' + ', '.join(s for s in unwell if s in previews)
     return not broken, note
 
 

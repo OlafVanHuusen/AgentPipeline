@@ -262,6 +262,56 @@ ticket and the repair arrives as a pull request. What is worth knowing:
   that is what the comment on the originating issue is for. A watchdog ticket always means "this
   used to work".
 
+**Every open pull request gets its own URL.** On the same tick the deployer also reads the *open
+pull requests* of the monorepo and of every registered repository. One that carries a manifest — a
+`deploy.json` at the root, or an `apps/<slug>/app.json` it touches — is deployed as a stack of its
+own at `https://pr-<number>-<slug>.clicque.de`, pinned to that branch's head commit. It follows the
+branch: every push builds a new image and the preview picks it up within five minutes. The deployer
+comments the URL on the pull request the first time it comes up.
+
+```bash
+deployctl status                      # previews appear alongside the apps, with their URL
+docker ps --filter name=sd-pr-        # the preview containers
+docker logs sd-preview-router         # the proxy every preview is reached through
+```
+
+What is worth knowing:
+
+- **A preview is capped at three** (`SURFACEDUMP_PREVIEW_MAX`) because this host has 7.6 GB of RAM.
+  The cap only ever refuses a **new** preview; one already serving keeps its URL.
+- **It shares the app's values, never its data.** The preview reads the same
+  `~/.config/surfacedump/<slug>.env` the deployed app reads, so it works without a second round of
+  `deployctl secrets` — and it runs unreviewed code with those values. An app for which that is not
+  acceptable says `"preview": false` in its manifest and is never previewed.
+  Its volumes are its own and start empty, and they are **deleted** with the preview.
+- **Merged or closed is the end of it.** The next tick takes the stack down, removes its data
+  directory and says so on the pull request. A draft is never previewed, nor is a pull request from
+  a fork.
+- **It is quiet when it breaks.** A preview that will not come up is reported on its own pull
+  request, never on the app's issue and never `@`-mentioning you; it files no watchdog ticket, and
+  it does not fail the 07:30 report. A branch is not an outage.
+- **A commit whose image is still building is a wait, not a failure.** The preview keeps serving
+  the previous commit until the new image exists.
+- Turn the whole thing off with `SURFACEDUMP_PREVIEWS=0` in the deployer unit's environment; the
+  running previews come down on the next tick.
+
+**The one Cloudflare step, done once.** Previews do not get a hostname each. They sit behind
+`sd-preview-router`, an nginx on `localhost:8199` that reads the `Host` header and forwards to the
+right preview, so **one wildcard public hostname** covers all of them for good:
+
+Cloudflare Zero Trust → Networks → Tunnels → your tunnel → Public Hostname → Add
+- Subdomain: `*`  ·  Domain: `clicque.de`  ·  Service: `HTTP` → `localhost:8199`
+
+Two things about that entry:
+
+- **It must be last in the list.** Public hostnames are matched in order, so every named app above
+  it keeps winning; the wildcard only catches what nothing else claimed. Drag it to the bottom, and
+  when you add an app later, add it *above* the wildcard.
+- **It changes nothing for a name that is not a live preview** — the router answers those with a
+  404. Before it existed they failed at the tunnel instead, which looked the same from outside.
+
+Port 8199 is reserved for the router and is never assigned to an app.
+
 After a deploy, the last manual step is one entry in Cloudflare Zero Trust → Networks → Tunnels →
 your tunnel → Public Hostname → Add: subdomain `<slug>`, domain `clicque.de`, service `HTTP` →
 `localhost:<port>`. The deployer comments the exact click-path on the originating issue.
@@ -281,7 +331,7 @@ Then, on the server, both of these for every change — both are idempotent:
 
 ```bash
 cd ~/.local/src/remote-agents
-python3 -m unittest discover -s tests   # 193 tests
+python3 -m unittest discover -s tests   # 219 tests
 bash scripts/install-user.sh            # agentctl + worker, poll and doctor units
 bash scripts/install-deployer.sh        # deployctl + deployer units
 ```
@@ -315,4 +365,7 @@ re-create on a first start must be byte-identical.
 | An app says `already current` when it should not | the image digest genuinely did not change; a change outside the Dockerfile's `COPY` paths rebuilds identically |
 | An app went red but no ticket appeared | `journalctl --user -u surfacedump-deployer` for `could not file a ticket` — a `gh` failure is retried next tick, never recorded as sent |
 | A ticket says an app is down but the page loads | the watchdog only ever probes `http://127.0.0.1:<port><health>`; a working page and a failing health path are both facts |
+| A preview never appeared | the image for that head commit is not built: the app's workflow has to run on `pull_request` and push the `head.sha` tag. `deployctl status` says `no image for <sha>` |
+| A preview URL 404s with "No preview is serving this hostname" | the router is up and that name is not a live preview — check the spelling, and check `deployctl status` |
+| An app's own URL started 404ing like a preview | the wildcard public hostname is above that app's entry in Cloudflare; drag the wildcard back to the bottom |
 | The deployer skipped an app | it could not read `deploy.json` (nor the older `surfacedump.json`) on the default branch — check `gh` is reachable from the unit's PATH |

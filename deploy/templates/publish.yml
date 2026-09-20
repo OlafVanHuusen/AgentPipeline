@@ -1,10 +1,18 @@
 # Goes to .github/workflows/publish.yml in the SurfaceDump repository.
 # Builds only the apps whose directory changed, and pushes them to ghcr.
+#
+# It runs on pull requests too, and that is what makes preview deploys possible:
+# the server deploys a pull request by pulling the image tagged with that pull
+# request's HEAD commit, so the tag has to exist before the merge. `latest` is
+# only ever moved by a push to main - a preview must never become the image the
+# deployed app is pulling.
 name: publish
 
 on:
   push:
     branches: [main]
+    paths: ["apps/**"]
+  pull_request:
     paths: ["apps/**"]
   workflow_dispatch:
     inputs:
@@ -15,12 +23,17 @@ on:
 jobs:
   changed:
     runs-on: ubuntu-latest
+    # A fork's pull request cannot push to ghcr with the built-in token, so
+    # there is nothing to build and nothing for the server to preview.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     outputs:
       apps: ${{ steps.pick.outputs.apps }}
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 2
+          # Deep enough to diff a pull request against its own base commit,
+          # which is not in a two-commit checkout.
+          fetch-depth: 0
       - id: pick
         run: |
           set -euo pipefail
@@ -28,6 +41,9 @@ jobs:
             list='["${{ github.event.inputs.app }}"]'
           elif [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             list=$(ls apps | jq -R . | jq -sc .)
+          elif [ "${{ github.event_name }}" = "pull_request" ]; then
+            list=$(git diff --name-only ${{ github.event.pull_request.base.sha }} ${{ github.event.pull_request.head.sha }} \
+                   | grep '^apps/' | cut -d/ -f2 | sort -u | jq -R . | jq -sc .)
           elif [ "${{ github.event.created }}" = "true" ] || [ "${{ github.event.before }}" = "0000000000000000000000000000000000000000" ]; then
             # The push created the branch, so there is no earlier commit to diff
             # against: git answers `fatal: bad object 0000000` and, without this
@@ -55,6 +71,11 @@ jobs:
         app: ${{ fromJSON(needs.changed.outputs.apps) }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          # The pull request's own commit, not the merge commit GitHub builds by
+          # default: the server pulls the image by that sha, so that is the tree
+          # the image has to be built from.
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
         with:
@@ -62,13 +83,20 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - id: name
-        run: echo "image=ghcr.io/$(echo '${{ github.repository_owner }}' | tr 'A-Z' 'a-z')/sd-${{ matrix.app }}" >> "$GITHUB_OUTPUT"
+        run: |
+          set -euo pipefail
+          image=ghcr.io/$(echo '${{ github.repository_owner }}' | tr 'A-Z' 'a-z')/sd-${{ matrix.app }}
+          sha='${{ github.event.pull_request.head.sha || github.sha }}'
+          {
+            echo "tags<<TAGS"
+            [ "${{ github.event_name }}" = "pull_request" ] || echo "$image:latest"
+            echo "$image:$sha"
+            echo "TAGS"
+          } >> "$GITHUB_OUTPUT"
       - uses: docker/build-push-action@v6
         with:
           context: apps/${{ matrix.app }}
           push: true
-          tags: |
-            ${{ steps.name.outputs.image }}:latest
-            ${{ steps.name.outputs.image }}:${{ github.sha }}
+          tags: ${{ steps.name.outputs.tags }}
           cache-from: type=gha
           cache-to: type=gha,mode=max

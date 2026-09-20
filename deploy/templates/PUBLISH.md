@@ -12,6 +12,7 @@ This repository holds small things that do not deserve a repository of their own
 - Creates the app's volume directories on the host.
 - Reads secret values from `~/.config/surfacedump/<slug>.env`, which only the owner writes. **No value ever goes in this repository.** An app with an unset secret is not started at all and claims no port.
 - Polls the health path after starting, and rolls back to the last working image if it never answers.
+- **Puts every open pull request on its own URL**, at `https://pr-<number>-<slug>.clicque.de`, and takes it down when the pull request is merged or closed. A preview runs with the app's values from the host but with its own empty data directories.
 
 ## Steps
 
@@ -40,6 +41,7 @@ This repository holds small things that do not deserve a repository of their own
    - `volumes` — `{"data": "/app/data"}`, a name for each directory the app must keep between deployments mapped to its path inside the container: a database file, uploads, a cache. Never commit the data.
    - `memory` — a Compose memory limit; `512M` unless the app plainly needs more.
    - `port` — only to pin a specific port, which is almost never wanted.
+   - `preview` — omit it. It defaults to true. Set it to `false` only if running an unmerged branch with this app's real values would be wrong.
 
 5. **Do not write a `compose.yml`.** The deployer generates one. An app with unusual needs may keep its own file, in which case that file wins and it must bind loopback only, on port 8080 inside the container — but reach for that last.
 
