@@ -292,8 +292,40 @@ What is worth knowing:
   it does not fail the 07:30 report. A branch is not an outage.
 - **A commit whose image is still building is a wait, not a failure.** The preview keeps serving
   the previous commit until the new image exists.
-- Turn the whole thing off with `SURFACEDUMP_PREVIEWS=0` in the deployer unit's environment; the
-  running previews come down on the next tick.
+- Turn the whole thing off with `SURFACEDUMP_PREVIEWS=0`; the running previews come down on the
+  next tick. See below — it is a drop-in, and it is the switch to reach for first.
+
+**If previews have to go.** Two levels, and the order matters: the kill switch lets the new code
+clean up after itself, which a revert cannot do because the reverted code has never heard of a
+preview.
+
+```bash
+mkdir -p ~/.config/systemd/user/surfacedump-deployer.service.d
+cat > ~/.config/systemd/user/surfacedump-deployer.service.d/previews.conf <<'CONF'
+[Service]
+Environment=SURFACEDUMP_PREVIEWS=0
+CONF
+systemctl --user daemon-reload
+deployctl sync                     # or wait five minutes for the timer
+```
+
+That takes every preview stack down, deletes its data directory, comments on each pull request,
+and stops `sd-preview-router`. Deployed apps are not touched. The drop-in lives beside the unit
+rather than in it, so re-running `install-deployer.sh` does not undo it — delete the file and
+`daemon-reload` to turn previews back on.
+
+If the code itself has to come out, `git revert` the commit and re-run the installers — but do the
+kill switch **first** and let one sync finish. Reverting with previews still up leaves two things
+behind, because the old code does not know they exist:
+
+```bash
+docker rm -f sd-preview-router                       # nothing else will ever stop it
+rm -rf ~/.local/share/surfacedump-data/pr-*          # preview data the old teardown does not clear
+```
+
+The old teardown does stop the `sd-pr-*` containers by itself, since it takes down any stack whose
+source is no longer declared. Left-over `preview` keys in `state.json` are ignored by it and do no
+harm.
 
 **The one Cloudflare step, done once.** Previews do not get a hostname each. They sit behind
 `sd-preview-router`, an nginx on `localhost:8199` that reads the `Host` header and forwards to the

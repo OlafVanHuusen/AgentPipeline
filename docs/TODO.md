@@ -27,6 +27,14 @@ not been touched. Three things, in this order, none of which can be done from a 
    images built anywhere yet (step 3), the honest expectation is that it lists the deployed apps
    and nothing else.
 
+   **This pull brings two changes at once**, and only one of them is additive. Previews add
+   stacks; the watchdog commit before it changed `healthy()` and the `served` gate inside
+   `reconcile`, which is the path every *deployed* app goes through. So if something breaks after
+   this sync, do not assume it is previews. `grep served ~/.local/share/surfacedump-deploy/state.json`
+   before pulling says which of the two the host is already running. The preview half has its own
+   off switch and does not need a revert — "If previews have to go" in
+   [OPERATIONS.md](OPERATIONS.md).
+
 2. **The wildcard hostname, once and never again.** Cloudflare Zero Trust → Networks → Tunnels →
    the tunnel → Public Hostname → Add: subdomain `*`, domain `clicque.de`, service `HTTP` →
    `localhost:8199`. Then drag it to the **bottom** of the list — public hostnames match in order,
