@@ -1255,6 +1255,27 @@ class AgentTests(unittest.TestCase):
                 self.assertIn('PROBLEM', out.getvalue())
                 self.assertIn(value[1][:20], out.getvalue())
 
+    def test_a_broken_app_says_whether_its_repair_is_already_queued(self):
+        # The report is read on a phone: "NOT HEALTHY" on its own asks the owner
+        # to go and look, and the whole point of the watchdog is that they do not
+        # have to. The deployer writes `ticket` when it has filed the repair.
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        home = Path(temp.name)
+        (home / 'state.json').write_text(json.dumps({
+            'hello': {'healthy': False, 'ticket': 'https://github.com/owner/hello/issues/12'},
+            'tetris': {'healthy': False},
+            'dash': {'healthy': True}}))
+        with patch.dict(os.environ, {'SURFACEDUMP_HOME': str(home)}):
+            ok, note = app.apps_health()
+        self.assertFalse(ok)
+        self.assertIn('hello (ticket filed)', note)
+        self.assertIn('tetris,', note + ',')
+        self.assertNotIn('tetris (ticket', note)
+        # No link in the line: the report is a summary, and the ticket is where
+        # the detail already lives.
+        self.assertNotIn('https://', note)
+
     def test_a_disabled_timer_is_a_problem_not_a_detail(self):
         self.healthy_probes()
         with patch.object(app, 'timer_health', return_value=(False, 'disabled')), \

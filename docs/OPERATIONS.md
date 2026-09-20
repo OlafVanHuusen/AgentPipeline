@@ -244,6 +244,24 @@ the app is healthy again. It comments on a *change*, not every five minutes — 
 gone quiet means the situation has not changed. `deployctl status` and the 07:30 report still carry
 the same facts.
 
+**An app that breaks after it was deployed files its own ticket.** On every tick the deployer also
+probes each app that is already up, on the image it is already running. One that was healthy and now
+is not gets an `agent-ready` issue in **its own repository**, carrying the health-check result, the
+running digest and the last 60 lines of its container log — so the poll picks it up like any other
+ticket and the repair arrives as a pull request. What is worth knowing:
+
+- **One outage, one ticket.** The next four ticks add nothing. The state file keeps the issue URL,
+  `deployctl status` prints it beside the app, and the 07:30 report says `(ticket filed)`.
+- **The stack is left running.** The watchdog reports; it never restarts, rolls back or stops an
+  app. `restart: unless-stopped` is the recovery path.
+- **If it recovers by itself**, a comment says so on that ticket and the ticket stays **open** — an
+  app that broke and fixed itself still has a cause. A later outage is then a new ticket.
+- **Values never travel.** Anything `deployctl secrets` holds for that app is blanked out of the log
+  before it is written, and on a **public** repository the log is not attached at all.
+- Nothing is filed for an app waiting on a secret, or one that never came up in the first place —
+  that is what the comment on the originating issue is for. A watchdog ticket always means "this
+  used to work".
+
 After a deploy, the last manual step is one entry in Cloudflare Zero Trust → Networks → Tunnels →
 your tunnel → Public Hostname → Add: subdomain `<slug>`, domain `clicque.de`, service `HTTP` →
 `localhost:<port>`. The deployer comments the exact click-path on the originating issue.
@@ -263,7 +281,7 @@ Then, on the server, both of these for every change — both are idempotent:
 
 ```bash
 cd ~/.local/src/remote-agents
-python3 -m unittest discover -s tests   # 145 tests
+python3 -m unittest discover -s tests   # 193 tests
 bash scripts/install-user.sh            # agentctl + worker, poll and doctor units
 bash scripts/install-deployer.sh        # deployctl + deployer units
 ```
@@ -295,4 +313,6 @@ re-create on a first start must be byte-identical.
 | A job is `blocked` | `runs/<jobid>/result.md`, then `agentctl retry` |
 | The poll queued nothing | `journalctl` for `search failed` — a transient `gh` error leaves jobs alone by design and recovers next tick |
 | An app says `already current` when it should not | the image digest genuinely did not change; a change outside the Dockerfile's `COPY` paths rebuilds identically |
+| An app went red but no ticket appeared | `journalctl --user -u surfacedump-deployer` for `could not file a ticket` — a `gh` failure is retried next tick, never recorded as sent |
+| A ticket says an app is down but the page loads | the watchdog only ever probes `http://127.0.0.1:<port><health>`; a working page and a failing health path are both facts |
 | The deployer skipped an app | it could not read `deploy.json` (nor the older `surfacedump.json`) on the default branch — check `gh` is reachable from the unit's PATH |

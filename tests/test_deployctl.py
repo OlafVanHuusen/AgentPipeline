@@ -167,10 +167,13 @@ class ManifestTests(unittest.TestCase):
 
 
 class HealthTests(unittest.TestCase):
-    def serve(self, status):
+    def serve(self, *statuses):
+        """The port of a server answering with each status in turn, last one repeating."""
+        answers = list(statuses)
+
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
-                self.send_response(status)
+                self.send_response(answers[0] if len(answers) == 1 else answers.pop(0))
                 self.end_headers()
                 self.wfile.write(b'hi')
 
@@ -198,6 +201,30 @@ class HealthTests(unittest.TestCase):
             ok, detail = app.healthy({'port': 9, 'health': '/', 'health_timeout': 0.2})
         self.assertFalse(ok)
         self.assertTrue(detail)
+
+    def test_an_app_serving_nothing_but_500s_is_not_healthy(self):
+        # It used to be: urlopen raises for 5xx exactly as it does for 4xx, and
+        # the handler read any raised code as proof that something was serving.
+        port = self.serve(500)
+        with patch.object(app, 'HEALTH_INTERVAL', 0.01):
+            ok, detail = app.healthy({'port': port, 'health': '/', 'health_timeout': 0.2})
+        self.assertFalse(ok)
+        self.assertEqual(detail, 'HTTP 500')
+
+    def test_a_5xx_while_the_app_starts_is_retried_not_believed(self):
+        # The reason a 5xx is retried rather than failed outright: an app that
+        # answers 503 for its first two seconds is starting, not broken.
+        port = self.serve(503, 503, 200)
+        with patch.object(app, 'HEALTH_INTERVAL', 0.01):
+            ok, detail = app.healthy({'port': port, 'health': '/', 'health_timeout': 5})
+        self.assertTrue(ok)
+        self.assertEqual(detail, 'HTTP 200')
+
+    def test_the_watchdog_can_ask_for_less_patience_than_a_deploy(self):
+        port = self.serve(500)
+        with patch.object(app, 'HEALTH_INTERVAL', 0.01):
+            ok, _ = app.healthy({'port': port, 'health': '/', 'health_timeout': 600}, timeout=0.2)
+        self.assertFalse(ok)
 
 
 class BoundaryTests(unittest.TestCase):
@@ -796,6 +823,260 @@ class RegistryTests(unittest.TestCase):
         self.assertIn('could not be deployed', told[0])
         # The most likely cause on a first deploy, named so it is not a puzzle.
         self.assertIn('Actions tab', told[0])
+
+
+class WatchdogTests(unittest.TestCase):
+    """An app that was healthy and now is not, noticed between two deploys."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.home = Path(self.temp.name)
+        self.env = patch.dict(os.environ, {'SURFACEDUMP_HOME': str(self.home),
+                                           'SURFACEDUMP_DATA': str(self.home / 'data'),
+                                           'SURFACEDUMP_SECRETS': str(self.home / 'secrets')})
+        self.env.start()
+        (self.home / 'compose.yml').write_text('services: {}\n')
+        # The visibility lookup is cached for the life of the process, so a test
+        # that did not clear it would answer with the previous test's repository.
+        app._VISIBILITY.clear()
+
+    def tearDown(self):
+        self.env.stop()
+        self.temp.cleanup()
+
+    def one_app(self):
+        return {'slug': 'oldgame', 'port': 8117, 'origin': 'owner/OldGame',
+                'issue': 'https://github.com/owner/OldGame/issues/4', 'image': 'ghcr.io/o/g',
+                'health': '/healthz', 'compose': self.home / 'compose.yml',
+                'directory': self.home, 'volume_names': [], 'mounts': {}, 'env': {},
+                'secrets': []}
+
+    @staticmethod
+    def serving():
+        """State for an app deployed on the current image and last seen healthy."""
+        return {'oldgame': {'digest': 'ghcr.io/o/g@sha256:new', 'port': 8117, 'healthy': True,
+                            'served': True, 'origin': 'owner/OldGame', 'announced': True,
+                            'updated': 1000.0, 'detail': 'HTTP 200'}}
+
+    def gh(self, visibility='PRIVATE', created='https://github.com/owner/OldGame/issues/12',
+           log='web-1 | TypeError: cannot read property of undefined'):
+        """(calls, patches) for one tick: Docker stubbed out, gh answering.
+
+        `app.run` stands in for every Docker call, which is also where the
+        container log comes from, so the ticket body is exercised for real.
+        """
+        calls = []
+
+        def answer(argv, **kwargs):
+            calls.append(argv)
+            if argv[1:3] == ['repo', 'view']:
+                return subprocess.CompletedProcess(argv, 0, stderr='',
+                                                   stdout=json.dumps({'visibility': visibility}))
+            if argv[1:3] == ['issue', 'create']:
+                return subprocess.CompletedProcess(argv, 0 if created else 1,
+                                                   stdout=created, stderr='')
+            return subprocess.CompletedProcess(argv, 0, stdout='', stderr='')
+
+        return calls, (patch.object(app, 'run', return_value=log),
+                       patch.object(app, 'digest_of', return_value='ghcr.io/o/g@sha256:new'),
+                       patch.object(app, 'compose'),
+                       patch.object(app.subprocess, 'run', side_effect=answer))
+
+    @staticmethod
+    def created(calls):
+        """The argv of every `gh issue create` in a run."""
+        return [argv for argv in calls if argv[1:3] == ['issue', 'create']]
+
+    @staticmethod
+    def body(argv):
+        return argv[argv.index('--body') + 1]
+
+    def tick(self, known, health, **world):
+        """One reconcile of an app whose image has not changed. Returns (line, calls)."""
+        calls, (runs, digest, composer, gh) = self.gh(**world)
+        with runs, digest, composer, gh, \
+             patch.object(app, 'healthy', return_value=health):
+            line = app.reconcile(self.one_app(), known)
+        return line, calls
+
+    def test_an_app_that_breaks_between_deploys_files_a_ticket_with_its_log(self):
+        # The deploy-time check passed weeks ago; nothing looked again until now.
+        known = self.serving()
+        line, calls = self.tick(known, (False, 'HTTP 500'))
+        self.assertIn('UNHEALTHY (HTTP 500)', line)
+        self.assertIn('issues/12', line)
+        filed = self.created(calls)
+        self.assertEqual(len(filed), 1)
+        self.assertIn('--repo', filed[0])
+        self.assertEqual(filed[0][filed[0].index('--repo') + 1], 'owner/OldGame')
+        self.assertEqual(filed[0][filed[0].index('--label') + 1], app.TICKET_LABEL)
+        told = self.body(filed[0])
+        self.assertIn('HTTP 500', told)
+        self.assertIn('127.0.0.1:8117/healthz', told)
+        self.assertIn('TypeError: cannot read property', told)
+        entry = known['oldgame']
+        self.assertFalse(entry['healthy'])
+        self.assertEqual(entry['ticket'], 'https://github.com/owner/OldGame/issues/12')
+        # What the app was deployed from is untouched: this is a symptom, not a deploy.
+        self.assertEqual(entry['digest'], 'ghcr.io/o/g@sha256:new')
+        self.assertTrue(entry['served'])
+
+    def test_the_label_is_created_before_the_ticket_asks_for_it(self):
+        # Nobody can file against a label the repository does not offer.
+        _, calls = self.tick(self.serving(), (False, 'HTTP 500'))
+        verbs = [argv[1:3] for argv in calls]
+        self.assertIn(['label', 'create'], verbs)
+        self.assertLess(verbs.index(['label', 'create']), verbs.index(['issue', 'create']))
+
+    def test_one_outage_files_one_ticket_not_one_every_five_minutes(self):
+        known = self.serving()
+        self.assertEqual(len(self.created(self.tick(known, (False, 'HTTP 500'))[1])), 1)
+        for _ in range(3):
+            line, calls = self.tick(known, (False, 'HTTP 503'))
+            self.assertEqual(self.created(calls), [])
+            self.assertIn('UNHEALTHY', line)
+
+    def test_the_stack_is_left_running_while_the_ticket_is_open(self):
+        # A container that has served for a month must not be torn down over a
+        # health check: `restart: unless-stopped` is the recovery path, not this.
+        known = self.serving()
+        calls, (runs, digest, composer, gh) = self.gh()
+        with runs, digest, gh, composer as composing, \
+             patch.object(app, 'healthy', return_value=(False, 'HTTP 500')):
+            app.reconcile(self.one_app(), known)
+            app.reconcile(self.one_app(), known)
+            composing.assert_not_called()
+
+    def test_an_app_that_comes_back_says_so_and_the_next_outage_is_a_new_ticket(self):
+        known = self.serving()
+        self.tick(known, (False, 'HTTP 500'))
+        line, calls = self.tick(known, (True, 'HTTP 200'))
+        self.assertIn('healthy again', line)
+        commented = [argv for argv in calls if argv[1:3] == ['issue', 'comment']]
+        self.assertEqual(len(commented), 1)
+        self.assertIn('https://github.com/owner/OldGame/issues/12', commented[0])
+        self.assertIn('intermittent rather than gone', self.body(commented[0]))
+        self.assertTrue(known['oldgame']['healthy'])
+        self.assertEqual(known['oldgame']['ticket'], '')
+        # A ticket is never closed from here, and the outage after it is its own.
+        self.assertEqual([argv for argv in calls if argv[1:3] == ['issue', 'close']], [])
+        self.assertEqual(len(self.created(self.tick(known, (False, 'HTTP 500'))[1])), 1)
+
+    def test_a_healthy_tick_says_nothing_and_keeps_the_deploy_time(self):
+        known = self.serving()
+        line, calls = self.tick(known, (True, 'HTTP 200'))
+        self.assertEqual(line, 'oldgame: already current')
+        self.assertEqual([argv for argv in calls if argv[1:3] == ['issue', 'create']], [])
+        # `updated` is when this app was deployed, which is what status reports.
+        self.assertEqual(known['oldgame']['updated'], 1000.0)
+
+    def test_a_public_repository_is_told_without_the_container_log(self):
+        _, calls = self.tick(self.serving(), (False, 'HTTP 500'), visibility='PUBLIC')
+        told = self.body(self.created(calls)[0])
+        self.assertNotIn('TypeError: cannot read property', told)
+        self.assertIn('docker compose -p sd-oldgame logs', told)
+        self.assertIn('HTTP 500', told)
+
+    def test_a_repository_that_cannot_be_read_is_treated_as_public(self):
+        _, calls = self.tick(self.serving(), (False, 'HTTP 500'), visibility='')
+        self.assertNotIn('TypeError: cannot read property', self.body(self.created(calls)[0]))
+
+    def test_a_value_set_on_the_host_never_reaches_the_ticket(self):
+        # The log is written by code nobody here reviewed; an app printing its own
+        # configuration on startup is ordinary.
+        with contextlib.redirect_stdout(io.StringIO()):
+            app.secrets('oldgame', ['SESSION_KEY=hunter2-and-then-some'], [])
+        _, calls = self.tick(self.serving(), (False, 'HTTP 500'),
+                             log='web-1 | starting with SESSION_KEY=hunter2-and-then-some')
+        told = self.body(self.created(calls)[0])
+        self.assertNotIn('hunter2-and-then-some', told)
+        self.assertIn('<SESSION_KEY redacted>', told)
+
+    def test_a_ticket_that_could_not_be_filed_is_not_recorded_as_filed(self):
+        known = self.serving()
+        line, calls = self.tick(known, (False, 'HTTP 500'), created='')
+        self.assertIn('could not file a ticket in owner/OldGame', line)
+        self.assertFalse(known['oldgame'].get('ticket'))
+        # ...so the next tick tries again rather than going quiet.
+        self.assertEqual(len(self.created(self.tick(known, (False, 'HTTP 500'))[1])), 1)
+
+    def test_a_refused_connection_still_makes_a_title_that_fits_on_a_line(self):
+        refused = '<urlopen error [Errno 111] Connection refused> ' * 4
+        _, calls = self.tick(self.serving(), (False, refused))
+        filed = self.created(calls)[0]
+        title = filed[filed.index('--title') + 1]
+        self.assertLessEqual(len(title), 110)
+        self.assertIn('oldgame is not serving:', title)
+        self.assertIn('Connection refused', title)
+        # The whole of it is still in the body, where there is room for it.
+        self.assertIn(refused.strip(), self.body(filed))
+
+    def test_an_app_waiting_for_a_secret_is_never_watched(self):
+        # It is not running, it claims no port, and nothing is wrong with it. A
+        # ticket saying "this used to work" would be false.
+        known = self.serving()
+        one = dict(self.one_app(), secrets=['SESSION_KEY'])
+        calls, (runs, digest, composer, gh) = self.gh()
+        with runs, digest, composer, gh, \
+             patch.object(app, 'healthy', return_value=(False, 'HTTP 500')) as probe:
+            line = app.reconcile(one, known)
+        self.assertIn('waiting for secrets', line)
+        probe.assert_not_called()
+        self.assertEqual(self.created(calls), [])
+
+    def test_an_app_that_never_came_up_is_the_deploy_path_not_a_ticket(self):
+        # A first deploy that fails already comments on the issue that asked for
+        # the app. A watchdog ticket always means "this used to work".
+        known = {}
+        calls, (runs, digest, composer, gh) = self.gh()
+        with runs, digest, composer, gh, \
+             patch.object(app, 'healthy', return_value=(False, 'HTTP 502')):
+            line = app.reconcile(self.one_app(), known)
+        self.assertIn('nothing to roll back to', line)
+        self.assertEqual(self.created(calls), [])
+        self.assertFalse(known['oldgame'].get('served'))
+
+    def test_the_ticket_goes_to_the_repository_that_declares_the_app(self):
+        self.assertEqual(app.ticket_repo({'origin': 'owner/OldGame'}), 'owner/OldGame')
+        # A mini project in the monorepo: the repository, not the directory in it.
+        self.assertEqual(app.ticket_repo({'origin': 'owner/SurfaceDump apps/tetris'}),
+                         'owner/SurfaceDump')
+        self.assertEqual(app.ticket_repo({'origin': ''}), '')
+
+    def test_an_app_known_only_from_an_older_state_file_is_still_watched(self):
+        # Written before `served` existed: it must not redeploy, and it must be
+        # probed like any other running app.
+        known = self.serving()
+        known['oldgame'].pop('served')
+        line, calls = self.tick(known, (False, 'HTTP 500'))
+        self.assertIn('already current', line)
+        self.assertEqual(len(self.created(calls)), 1)
+
+    def test_a_deploy_that_fixes_an_open_outage_says_so_on_its_ticket(self):
+        known = self.serving()
+        self.tick(known, (False, 'HTTP 500'))
+        calls, (runs, _, composer, gh) = self.gh()
+        with runs, composer, gh, \
+             patch.object(app, 'digest_of', return_value='ghcr.io/o/g@sha256:fixed'), \
+             patch.object(app, 'healthy', return_value=(True, 'HTTP 200')):
+            line = app.reconcile(self.one_app(), known)
+        self.assertIn('deployed', line)
+        commented = [argv for argv in calls if argv[1:3] == ['issue', 'comment']]
+        self.assertIn('https://github.com/owner/OldGame/issues/12', commented[-1])
+        self.assertIn('may already be fixed', self.body(commented[-1]))
+        self.assertEqual(known['oldgame']['ticket'], '')
+
+    def test_an_app_held_on_a_refused_image_is_watched_too(self):
+        # It is serving the previous digest; nothing about that is less worth
+        # checking, and the next image is deliberately not tried again.
+        known = {'oldgame': {'digest': 'ghcr.io/o/g@sha256:old', 'port': 8117, 'healthy': True,
+                             'served': True, 'refused': 'ghcr.io/o/g@sha256:new',
+                             'origin': 'owner/OldGame', 'announced': True, 'updated': 1000.0}}
+        line, calls = self.tick(known, (False, 'HTTP 500'))
+        self.assertIn('holding', line)
+        self.assertIn('UNHEALTHY', line)
+        self.assertEqual(len(self.created(calls)), 1)
+        self.assertEqual(known['oldgame']['digest'], 'ghcr.io/o/g@sha256:old')
 
 
 if __name__ == '__main__':

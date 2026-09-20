@@ -2247,7 +2247,10 @@ def apps_health():
         # Expected, not broken: it waits for the owner and claims no port.
         note += '; waiting for values: ' + ', '.join(waiting)
     if broken:
-        note += '; NOT HEALTHY: ' + ', '.join(broken)
+        # A ticket means the deployer's watchdog already filed the repair, so the
+        # line says what is being done about it rather than only that it is red.
+        note += '; NOT HEALTHY: ' + ', '.join(
+            s + (' (ticket filed)' if known[s].get('ticket') else '') for s in broken)
     return not broken, note
 
 

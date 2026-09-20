@@ -43,6 +43,16 @@ PORT_RANGE = (8100, 8199)
 SLUG = re.compile(r'^[a-z0-9][a-z0-9-]{0,31}$')
 HEALTH_TIMEOUT = 90
 HEALTH_INTERVAL = 3
+# The watchdog's own patience, spent between deploys rather than during one. Short
+# on purpose: every app already up is probed on every tick, and a deploy-length
+# wait per app would push one reconcile past the five minutes until the next.
+# Still long enough for a few retries, so one bad response is not an outage.
+WATCH_TIMEOUT = 15
+# What a watchdog ticket is labelled with, so the runner's poll picks it up like
+# any other ticket. The intake label belongs to agentctl, not to this file; a
+# second name for the same thing is how the two would drift apart.
+TICKET_LABEL = 'agent-ready'
+TICKET_LOG_LINES = 60
 # An app may raise its own deadline: a first start that seeds a volume or fetches
 # data legitimately takes longer than a restart. Capped so one slow app cannot eat
 # the deployer unit's own TimeoutStartSec and stall every other app behind it.
@@ -253,6 +263,148 @@ def recovered(app, entry):
     react(issue, 'done')
     return say(issue, f'`{app["slug"]}` is healthy again and serving on '
                       f'`localhost:{app["port"]}`. Nothing further is needed.')
+
+
+# A lookup answered once per run. A repository this cannot read counts as public,
+# because that is the guess that cannot leak a log line.
+_VISIBILITY = {}
+
+
+def public_repo(name):
+    """Whether a repository is public. Anything unknown, unreachable or odd is."""
+    if name not in _VISIBILITY:
+        try:
+            found = json.loads(quiet(['repo', 'view', name, '--json', 'visibility']) or '{}')
+            _VISIBILITY[name] = str(found.get('visibility') or '').upper() != 'PRIVATE'
+        except (ValueError, AttributeError):
+            _VISIBILITY[name] = True
+    return _VISIBILITY[name]
+
+
+def ticket_repo(app):
+    """The repository a breakage ticket belongs in: the one that declares the app.
+
+    An app from the monorepo carries `<owner>/<repo> apps/<slug>` as its origin,
+    an app with a repository of its own carries just the name; both answer here.
+    """
+    name = (app.get('origin') or '').split(' ')[0]
+    return name if REPO_NAME.match(name) else ''
+
+
+def redact(slug, text):
+    """Blank out any value this host holds for the app before the text leaves it.
+
+    A container log is written by code nobody here reviewed, and an app that logs
+    its own configuration on startup is not unusual. Values shorter than four
+    characters are left alone: replacing those would shred the log without
+    protecting anything worth protecting.
+    """
+    for name, value in load_secrets(env_file(slug)).items():
+        if len(value.strip()) >= 4:
+            text = text.replace(value.strip(), f'<{name} redacted>')
+    return text
+
+
+def container_logs(app, image):
+    """The tail of this app's own log, so a ticket carries its evidence with it."""
+    try:
+        text = run(['docker', 'compose', '-p', PREFIX + app['slug'], '-f', str(app['compose']),
+                    'logs', '--no-color', '--timestamps', '--tail', str(TICKET_LOG_LINES)],
+                   cwd=app['directory'], timeout=120, check=False,
+                   env={'SD_IMAGE': image, 'SD_PORT': str(app['port']),
+                        'SD_ENV_FILE': str(env_file(app['slug'])),
+                        'SD_DATA': str(data_dir(app['slug']))})
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        return f'(the container log could not be read: {error})'
+    return redact(app['slug'], text)[-4000:] or '(the container has printed nothing)'
+
+
+def file_ticket(app, entry, detail):
+    """File one ticket for one outage, in the repository that owns the app.
+
+    Deliberately one per outage and not one per tick: the repair is a pull request
+    written by the runner, and a second ticket while the first is open would put a
+    second agent on the same fault. Cleared when the app answers again, so a later
+    outage is a new ticket rather than silence.
+    """
+    repo = ticket_repo(app)
+    if not repo or entry.get('ticket'):
+        return ''
+    digest = (entry.get('digest') or app['image']).split('@')[-1][:19]
+    evidence = ('The container log is not attached: this repository is public, and the log is '
+                'written by code nobody vetted for what it prints. It is on the host, under '
+                '`docker compose -p ' + PREFIX + app['slug'] + ' logs`.'
+                if public_repo(repo) else
+                'Last lines of the container log:\n\n```\n'
+                + container_logs(app, entry.get('digest') or app['image']) + '\n```')
+    body = (f'`{app["slug"]}` was deployed and answering its health check, and now is not. '
+            'Found between two deploys rather than at deploy time, so the image did not '
+            'change - something the running app depends on did.\n\n'
+            f'- Health check: `GET http://127.0.0.1:{app["port"]}{app.get("health", "/")}`\n'
+            f'- What it answers now: **{detail}**\n'
+            f'- Running image: `{digest}`\n'
+            f'- First noticed: {time.strftime("%Y-%m-%d %H:%M", time.localtime())}\n\n'
+            + evidence + '\n\n'
+            'Find the cause and open a pull request here. Nothing needs deploying by hand: the '
+            "merged image is built by this repository's own workflow and picked up within five "
+            'minutes. The stack was left running, so if it recovers by itself a comment here will '
+            'say so - that is a fact about the symptom, not a reason to close this.')
+    quiet(['label', 'create', TICKET_LABEL, '--repo', repo, '--color', 'd93f0b',
+           '--description', 'Queued for the agent runner'])
+    # A refused connection arrives as a whole `urlopen` error; a title is a line.
+    headline = ' '.join(str(detail).split())[:80]
+    url = quiet(['issue', 'create', '--repo', repo, '--label', TICKET_LABEL,
+                 '--title', f'{app["slug"]} is not serving: {headline}', '--body', body]).strip()
+    if not url:
+        # Nothing was filed, so nothing is recorded as filed and the next tick
+        # tries again. A ticket that failed to be written must never read as sent.
+        return f' (could not file a ticket in {repo})'
+    entry['ticket'] = url
+    return ' (filed ' + url + ')'
+
+
+def mend(app, entry, deployed=False):
+    """Say on the breakage ticket that the app came back, and stop tracking it.
+
+    Never closes it. A ticket the runner may already be working is not this
+    function's to resolve, and an outage that ended by itself is the part of the
+    report a person most wants to read.
+    """
+    url = entry.get('ticket', '')
+    entry['ticket'] = ''
+    if not url:
+        return ''
+    why = ('A new image was deployed and answers the health check, so this may already be fixed - '
+           'say so here and close it if that was the cause.' if deployed else
+           'This is on the same image, with nothing deployed in between, which makes the fault '
+           'intermittent rather than gone. The cause is still open.')
+    return say(url, f'`{app["slug"]}` is answering its health check again. ' + why)
+
+
+def watch(app, known):
+    """One probe of an app already running its current image. Returns a report note.
+
+    The deploy-time check used to be the only look this system ever took: between
+    two deploys an app could serve 500s for a week and the state file would still
+    say healthy. The stack is deliberately left alone here - the container's own
+    restart policy is the recovery path, and an app that has been up for a month
+    must not be torn down over one bad tick.
+    """
+    entry = known.setdefault(app['slug'], {})
+    ok, detail = healthy(app, WATCH_TIMEOUT)
+    if ok and entry.get('healthy', True):
+        # The ordinary tick. `updated` is left where it is on purpose: it is when
+        # this app was last deployed, and overwriting it every five minutes would
+        # take that answer away from `deployctl status`.
+        return ''
+    entry['updated'] = time.time()
+    if ok:
+        entry['healthy'] = True
+        entry['detail'] = f'healthy again ({detail})'
+        return '; healthy again' + mend(app, entry)
+    entry['healthy'] = False
+    entry['detail'] = f'UNHEALTHY between deploys: {detail}'
+    return f'; UNHEALTHY ({detail})' + file_ticket(app, entry, detail)
 
 
 def data_home():
@@ -606,23 +758,35 @@ def compose(app, image, *action):
                                           'SD_DATA': str(ensure_volumes(app))})
 
 
-def healthy(app):
+def healthy(app, timeout=None):
+    """(ok, detail) for one app's health path, retried until its deadline.
+
+    A 4xx still proves something is listening and serving its own routing. A 5xx
+    does not: it is the app failing, which is the one thing this check exists to
+    notice, so it is retried like a refused connection and fails the deadline.
+    `urlopen` raises for both codes alike, which is how a 5xx used to be read as
+    proof of life and an app serving nothing but 500s was recorded healthy.
+    """
     url = f'http://127.0.0.1:{app["port"]}{app.get("health", "/")}'
-    deadline = time.monotonic() + app.get('health_timeout', HEALTH_TIMEOUT)
+    patience = app.get('health_timeout', HEALTH_TIMEOUT) if timeout is None else timeout
+    deadline = time.monotonic() + patience
     last = 'no attempt'
-    while time.monotonic() < deadline:
+    while True:
         try:
             with urllib.request.urlopen(url, timeout=5) as response:
-                if 200 <= response.status < 500:
-                    return True, f'HTTP {response.status}'
-                last = f'HTTP {response.status}'
+                status = response.status
         except urllib.error.HTTPError as error:
-            # A 4xx still proves something is listening and serving.
-            return True, f'HTTP {error.code}'
+            status = error.code
+            error.close()
         except (urllib.error.URLError, OSError, ValueError) as error:
-            last = str(error)
+            status, last = None, str(error)
+        if status is not None:
+            if status < 500:
+                return True, f'HTTP {status}'
+            last = f'HTTP {status}'
+        if time.monotonic() >= deadline:
+            return False, last
         time.sleep(HEALTH_INTERVAL)
-    return False, last
 
 
 def reconcile(app, known):
@@ -632,9 +796,11 @@ def reconcile(app, known):
     previous = entry.get('digest', '')
     # Carried through every exit below. Losing `announced` re-announces an app on
     # recovery; losing `origin` makes an unreadable manifest look like a deleted
-    # one and takes the stack down; losing `alerted` repeats the alert every tick.
+    # one and takes the stack down; losing `alerted` repeats the alert every tick;
+    # losing `ticket` files a second one for an outage already filed.
     carried = {'origin': app['origin'], 'announced': bool(entry.get('announced')),
-               'alerted': entry.get('alerted', '')}
+               'alerted': entry.get('alerted', ''), 'ticket': entry.get('ticket', ''),
+               'served': bool(entry.get('served'))}
     if not app.get('enabled', True):
         if previous:
             compose(app, previous or app['image'], 'down')
@@ -656,20 +822,28 @@ def reconcile(app, known):
     ensure_volumes(app)
     run(['docker', 'pull', app['image']], timeout=1800)
     wanted = digest_of(app['image'])
-    if wanted == previous and entry.get('healthy'):
-        return f'{slug}: already current'
-    if wanted == entry.get('refused') and entry.get('healthy'):
+    # `served` rather than `healthy`: the watchdog below writes `healthy` now, and
+    # gating on it would make one bad probe redeploy - and, with no earlier digest
+    # to fall back to, stop - an app that has been serving for a month. An entry
+    # written before `served` existed answers through `healthy`, once.
+    running = entry.get('served') or entry.get('healthy')
+    if wanted == previous and running:
+        return f'{slug}: already current' + watch(app, known)
+    if wanted == entry.get('refused') and running:
         # This exact image already failed its health check and was rolled back.
         # Without this the reconcile would redeploy it, fail, and roll back again
         # every five minutes - an app flapping down and up until someone looked.
-        return f'{slug}: holding {previous.split("@")[-1][:19]}; the current image failed already'
+        return (f'{slug}: holding {previous.split("@")[-1][:19]}; the current image failed already'
+                + watch(app, known))
     compose(app, wanted, 'up', '-d', '--remove-orphans')
     ok, detail = healthy(app)
     if ok:
         known[slug] = {**carried, 'digest': wanted, 'port': app['port'], 'healthy': True,
-                       'announced': True, 'updated': time.time(), 'detail': detail}
+                       'announced': True, 'served': True, 'updated': time.time(),
+                       'detail': detail}
         note = '' if carried['announced'] else announce(app)
         note += recovered(app, carried)
+        note += mend(app, known[slug], deployed=True)
         known[slug]['alerted'] = ''
         return f'{slug}: deployed {wanted.split("@")[-1][:19]} ({detail}){note}'
     # Unhealthy: go back to the last digest that worked, or stop the stack.
@@ -677,8 +851,8 @@ def reconcile(app, known):
         compose(app, previous, 'up', '-d')
         back, back_detail = healthy(app)
         known[slug] = {**carried, 'digest': previous, 'port': app['port'], 'healthy': back,
-                       'refused': wanted, 'updated': time.time(),
-                       'detail': f'rolled back: {back_detail}'}
+                       'served': carried['served'] or back, 'refused': wanted,
+                       'updated': time.time(), 'detail': f'rolled back: {back_detail}'}
         note = alert(app, known[slug], 'rolled-back', detail)
         return f'{slug}: UNHEALTHY ({detail}); rolled back to the previous image{note}'
     compose(app, wanted, 'down')
@@ -736,7 +910,8 @@ def status():
         mark = ('WAIT  ' if info.get('waiting') else 'ok    ' if info.get('healthy') else 'BROKEN')
         when = time.strftime('%Y-%m-%d %H:%M', time.localtime(info.get('updated', 0)))
         print(f'{mark} {slug:<20} :{info.get("port")}  {when}  '
-              f'{info.get("digest", "").split("@")[-1][:19]}  {info.get("detail", "")}')
+              f'{info.get("digest", "").split("@")[-1][:19]}  {info.get("detail", "")}'
+              + (f'  -> {info["ticket"]}' if info.get('ticket') else ''))
     return 0
 
 

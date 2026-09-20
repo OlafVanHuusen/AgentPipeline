@@ -1,11 +1,12 @@
 # Knowledge — the Surface agent system
 
 Everything worth knowing that is not obvious from the code. Commands live in
-[OPERATIONS.md](OPERATIONS.md). Last verified 2026-09-19.
+[OPERATIONS.md](OPERATIONS.md). Last verified 2026-09-20.
 
 A labelled GitHub issue becomes a pull request written by one agent, reviewed by the other, merged by
 the owner, and — for apps — built into an image and deployed on the Surface. The owner's only manual
-steps are writing the issue, merging, and adding a Cloudflare hostname once per app.
+steps are writing the issue, merging, and adding a Cloudflare hostname once per app. A deployed app
+that stops serving files its own labelled issue, which is this same loop closing on itself.
 
 ## Hosts and accounts
 
@@ -63,6 +64,9 @@ branch; assigns a port in
 rolls back to the last working digest on failure and HOLDS the image that failed;
 comments the port + Cloudflare step once, and comments again — @mentioning the owner —
 if the deploy fails, is rolled back, or comes back up
+  │ on the SAME tick it probes every app already up, on the image it is already running
+  ▼ one that was healthy and now is not files an agent-ready issue in its OWN repository,
+    carrying the container log — which re-enters this pipeline at the top
   ▼ owner adds one public hostname in Cloudflare Zero Trust. Nothing is reachable until then.
 ```
 
@@ -103,6 +107,11 @@ owner as a comment on their own issue instead.
   afterwards never re-runs it.
 - **No agent signs its work.** Every prompt forbids `Co-Authored-By`, "Generated with", or any model
   name in a commit, PR or comment. Both CLIs add one by default, so it has to be said explicitly.
+- **A watchdog reports; it never repairs.** When an app that was serving stops serving, the
+  deployer files a ticket and leaves the stack running: the container's own `restart:
+  unless-stopped` is the recovery path. Tearing an app down because one health probe failed would
+  turn a bad minute into an outage, and with the image unchanged there is nothing to roll back to
+  anyway. The repair arrives as a pull request, like every other change.
 - **Never claim something works that has not been run.** "Unit tested" and "proven on the real
   subscription" are tracked separately below, and the distinction has mattered repeatedly.
 
@@ -172,14 +181,19 @@ worker's exact `ORDER BY priority DESC, created` against the live database, and 
 ## Not proven
 
 - A real usage limit. The resume-after-cooldown path has unit coverage on both agents only.
+- The watchdog and the ticket it files. Both sides are unit-tested — the probe, the
+  one-ticket-per-outage bit, the redaction, the public-repository path — but no app has yet broken
+  on this host *between* two deploys. TODO.md has the drill.
 
 ## Open
 
 A P3 on MoodSwings `public/index.html:22`: the spacer span moved to child 6, so
 `css/style.css:73-82` styles the blank instead of the `g`.
 
-`healthy()` in `deployctl.py:618-621` calls any HTTP error code healthy, 5xx included. `urlopen`
-raises `HTTPError` for 4xx *and* 5xx, and that handler returns `True` on `error.code` without
-looking at it, so the `200 <= status < 500` test above it never sees an error response. An app
-serving nothing but 500s is recorded `HTTP 500` and healthy. Found during the rollback drill,
-which is why the drill had to break the listen port rather than return a 503.
+## Closed since
+
+`healthy()` used to call any HTTP error code healthy, 5xx included: `urlopen` raises `HTTPError` for
+4xx *and* 5xx alike, and the handler returned `True` on `error.code` without looking at it, so an app
+serving nothing but 500s was recorded `HTTP 500` and healthy. It is why the rollback drill had to
+break the listen port rather than return a 503. A 5xx is now retried like a refused connection and
+fails the deadline; a 4xx still counts as listening, which is the distinction that was missing.
