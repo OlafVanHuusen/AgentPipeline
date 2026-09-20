@@ -134,17 +134,25 @@ channel against real GitHub (`/status`, `/help`, `/retry --fresh`); `--fresh` cl
 pull request and deleting its branch; and a `GO` on the third round of the retry, once the
 reviewer was told which round it was judging.
 
+Then **the rollback path, on `hello`, deliberately**: a merged PR built an image whose nginx listened
+on the wrong port, the deployer deployed it, failed the health check with `Connection reset by peer`,
+brought the previous digest back up, recorded the broken one as `refused`, and posted **the first
+deploy alert this system has ever sent**. The tick after that printed `holding sha256:f856bf597fce;
+the current image failed already` instead of redeploying — the flap is really gone. Restoring the
+port cleared `refused`, deployed the new digest, posted the recovery comment and flipped the issue
+reaction from `confused` to `hooray`. Both halves are proven on the real host now, not in a unit test.
+
 ## Not proven
 
-- **The rollback branch.** No app has ever gone unhealthy *after* a working digest, which is the path
-  that re-ups the old image. Unit-tested only. Writing the deploy alerts exposed a defect on it:
-  after a rollback the stored digest was the *old* one, so the next reconcile pulled the same broken
-  image, failed, and rolled back again — an app flapping down and up every five minutes. The failed
-  digest is now recorded as `refused` and skipped until a new image is pushed. Still unit-tested only.
-- **A deploy alert.** No deploy has ever failed, so no alert has ever been posted.
 - A real usage limit. The resume-after-cooldown path has unit coverage on both agents only.
 
 ## Open
 
 A P3 on MoodSwings `public/index.html:22`: the spacer span moved to child 6, so
 `css/style.css:73-82` styles the blank instead of the `g`.
+
+`healthy()` in `deployctl.py:618-621` calls any HTTP error code healthy, 5xx included. `urlopen`
+raises `HTTPError` for 4xx *and* 5xx, and that handler returns `True` on `error.code` without
+looking at it, so the `200 <= status < 500` test above it never sees an error response. An app
+serving nothing but 500s is recorded `HTTP 500` and healthy. Found during the rollback drill,
+which is why the drill had to break the listen port rather than return a 503.
